@@ -1268,10 +1268,12 @@ export PATH="$HOME/.local/bin:$PATH"
 # its temp dir. The box's /tmp is a RAM-backed tmpfs capped at a fraction of host
 # memory and emptied only when the box stops, so days of agent sessions fill it and
 # every byte counts against the box memory limit. Use the disk-backed directory
-# from /etc/tmpfiles.d/waterbox-claude-tmp.conf instead; when it is missing or not
-# ours, leave the variable unset so Claude Code falls back to /tmp.
+# from /etc/tmpfiles.d/waterbox-claude-tmp.conf instead. Claude Code reads its own
+# variable; the programs it starts (pytest, browsers, compilers) read TMPDIR and
+# leave far more behind. When the directory is missing or not ours, leave both
+# unset so everything falls back to /tmp.
 [[ -d /var/tmp/claude && -O /var/tmp/claude && -w /var/tmp/claude ]] \
-    && export CLAUDE_CODE_TMPDIR=/var/tmp/claude
+    && export CLAUDE_CODE_TMPDIR=/var/tmp/claude TMPDIR=/var/tmp/claude
 
 # Claude Code records absolute installLocation paths in known_marketplaces.json.
 # The 1.9 layout migration moved ~/.claude-env to ~/.agent-env/claude without

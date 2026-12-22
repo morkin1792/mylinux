@@ -71,6 +71,8 @@ fi
 # the tmpfiles rule that creates and age-cleans it have to name the same directory.
 assert_has "$(cat "$TMP/zshrc")" 'export CLAUDE_CODE_TMPDIR=/var/tmp/claude' \
     "zshrc moves Claude Code temp files off /tmp"
+assert_has "$(cat "$TMP/zshrc")" ' TMPDIR=/var/tmp/claude' \
+    "zshrc moves the temp files of everything else off /tmp"
 assert_has "$(grep -F 'd /var/tmp/claude ' "$WB")" \
     '"d /var/tmp/claude 0700 $USER_NAME $USER_NAME 7d"' \
     "tmpfiles rule creates and age-cleans the Claude Code temp dir"
