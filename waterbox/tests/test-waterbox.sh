@@ -169,7 +169,7 @@ run_parser() {
         help_share() { echo CALL:help-share; }
         help_wake() { echo CALL:help-wake; }
         help_schedule() { echo CALL:help-schedule; }
-        start_sandbox() { printf "CALL:start:<%s>:gui=%s:here=%s:audio=%s:gamepad=%s:x11=%s:usb=%s\n" "${1:-}" "$WATERBOX_GUI" "$WATERBOX_HERE" "${WATERBOX_AUDIO:-0}" "${WATERBOX_GAMEPAD:-0}" "$WATERBOX_X11" "${WATERBOX_USB:-0}"; }
+        start_sandbox() { printf "CALL:start:<%s>:gui=%s:here=%s:audio=%s:gamepad=%s:x11=%s\n" "${1:-}" "$WATERBOX_GUI" "$WATERBOX_HERE" "${WATERBOX_AUDIO:-0}" "${WATERBOX_GAMEPAD:-0}" "$WATERBOX_X11"; }
         stop_sandbox() { echo CALL:stop; }
         restart_sandbox() { echo CALL:restart; }
         status_sandbox() { echo CALL:status; }
@@ -182,6 +182,10 @@ run_parser() {
         share_manager() { echo CALL:share-manager; }
         manage_share() { printf "CALL:share:<%s>:<%s>\n" "$1" "${2:-}"; }
         list_shares() { echo CALL:share-list; }
+        share_chooser() { echo CALL:share-chooser; }
+        usb_manager() { echo CALL:usb-manager; }
+        manage_usb() { printf "CALL:usb:<%s>:<%s>\n" "$1" "${2:-}"; }
+        list_usb() { echo CALL:usb-list; }
         wake_manager() { echo CALL:wake-manager; }
         manage_wake_claude() { printf "CALL:wake"; printf " <%s>" "$@"; echo; }
         wake_add() { printf "CALL:wake-add:<%s>\n" "$1"; }
@@ -213,6 +217,16 @@ assert_has "$(run_parser schedule-command sess 12:00 "" daily)" \
     "CALL:schedule <add> <sess> <12:00> <> <daily>" "mode is the optional last argument"
 assert_has "$(run_parser share add "/tmp/a b")" \
     "CALL:share:<add>:</tmp/a b>" "share path containing spaces"
+assert_has "$(run_parser share)" "CALL:share-chooser" "bare share asks folders or USB"
+assert_has "$(run_parser share usb)" "CALL:usb-manager" "share usb opens the USB manager"
+assert_has "$(run_parser share usb add)" "CALL:usb:<add>:<>" "share usb add opens the picker"
+assert_has "$(run_parser share usb add 10c4:ea60)" "CALL:usb:<add>:<10c4:ea60>" "share usb add by id"
+assert_has "$(run_parser share usb detach 10c4:ea60:0001:3-7)" "CALL:usb:<detach>:<10c4:ea60:0001:3-7>" \
+    "share usb detach by entry"
+assert_has "$(run_parser share list)" "CALL:usb-list" "share list includes USB devices"
+parser_fails share usb detach
+parser_fails share usb bogus
+parser_fails share usb add a b
 assert_has "$(run_parser autostart)" "CALL:autostart:<>" "bare autostart shows status"
 assert_has "$(run_parser autostart on)" "CALL:autostart:<on>" "autostart on dispatch"
 assert_has "$(run_parser autostart off)" "CALL:autostart:<off>" "autostart off dispatch"
@@ -755,9 +769,9 @@ assert_eq 2 "$(grep -c 'if \[ "$BOOT_COLD" = 1 \]; then resume_after_boot; fi' "
     "restore/discard runs after cold boots only"
 assert_eq 0 "$(awk '/^boot_min\(\)/,/^}/' "$TMP/helper.bash" | grep -c resume_after_boot || true)" \
     "wake boots never consume a pending restore"
-assert_has "$(grep -A5 '^    autostart)' "$TMP/helper.bash")" 'boot_full 0 0 0 0 0 0' \
-    "autostart boots secure, without GUI, USB, audio or gamepads"
-assert_has "$(grep -B1 'boot_full 0 0 0 0 0 0' "$TMP/helper.bash")" 'unattended_lock' "autostart waits for a wake"
+assert_has "$(grep -A5 '^    autostart)' "$TMP/helper.bash")" 'boot_full 0 0 0 0 0' \
+    "autostart boots secure, without GUI, audio or gamepads (saved USB shares still attach)"
+assert_has "$(grep -B1 'boot_full 0 0 0 0 0' "$TMP/helper.bash")" 'unattended_lock' "autostart waits for a wake"
 assert_has "$(awk '/^    wake\)/,/boot_min/' "$TMP/helper.bash")" 'unattended_lock' \
     "wake takes the lock before it can boot"
 assert_eq 1 "$(grep -c 'RESUME_MARK_DIR="/var/lib/waterbox"' "$TMP/helper.bash")" "root-owned marker directory"
@@ -870,7 +884,13 @@ AGENT
             [[ $(ls "$rt/home/.local/state/waterbox-resume/now/panes" 2>/dev/null | wc -l) -ge 2 ]] && break
             sleep 0.1
         done
-        sleep 0.5
+        # Let the fake agents exit and tmux's automatic-rename (on a timer) settle, or a
+        # window name can change between the two snapshots on a slow or busy host.
+        for _ in {1..50}; do
+            tmux list-panes -a -F '#{pane_current_command}' | grep -qx python3 || break
+            sleep 0.1
+        done
+        sleep 1
         python3 "$R" snapshot
         ino=$(stat -c %i "$rt/home/.local/state/waterbox-resume/now/layout.json")
         python3 "$R" snapshot
@@ -921,6 +941,24 @@ assert_eq 2 "$(grep -c -- '--property=DevicePolicy=closed' "$WB")" "closed devic
     || fail "private-user isolation missing from a secure path"
 assert_eq 0 "$(grep -E '^[[:space:]]*nsenter ' "$WB" | grep -vc -- '--all' || true)" "partial nsenter count"
 assert_eq 0 "$(grep -Ec '^[[:space:]]*machinectl status' "$TMP/helper.bash" || true)" "raw guest process-tree status count"
+# sudo keeps the caller's working directory: the helper leaves it before any verb
+# runs, and every Python it starts is isolated (-I), so nothing is imported from
+# the caller's directory or environment as root.
+assert_eq 'cd / || exit 1' "$(grep -v -e '^#' -e '^$' "$TMP/helper.bash" | head -n 1)" "the helper starts with cd /"
+assert_eq 0 "$(grep 'python3' "$TMP/helper.bash" | grep -v '^[[:space:]]*#' | grep -vc 'python3 -I ' || true)" \
+    "every helper Python runs isolated"
+[[ "$(grep -cE 'python3 -I ' "$TMP/helper.bash")" -ge 5 ]] || fail "helper Python invocations not found"
+# The share-mount shim gets the box_devnode treatment: no import after the chroot.
+mib=$(awk '/^mount_into_box\(\)/,/^PY$/' "$TMP/helper.bash")
+awk "/<<'PY'/{c=1; next} /^PY\$/{exit} c" <<< "$mib" > "$TMP/mountshim.py"
+python3 -m py_compile "$TMP/mountshim.py"
+for needle in 'signal.SIG_DFL' 'signal.SIGPIPE' 'except BaseException' 'os._exit(' 'finally:'; do
+    assert_has "$mib" "$needle" "the share-mount shim hardening: $needle"
+done
+assert_eq 0 "$(grep -c 'print(' "$TMP/mountshim.py" || true)" "the share-mount shim never prints after the chroot"
+assert_has "$(python3 -I "$TMP/mountshim.py" 0 /a /b - /w 2>&1 || true)" "idmap mount: invalid container leader" \
+    "the share-mount shim still validates its arguments"
+assert_has "$(grep -n 'boot-time settings' "$WB")" 'Display/GPU/audio/gamepad flags' "USB is no longer a boot flag"
 for setting in TasksMax OOMPolicy; do
     [[ "$(grep -c -- "--property=$setting" "$WB")" -ge 2 ]] \
         || fail "$setting missing from a boot path"
@@ -957,15 +995,14 @@ assert_eq 0 "$(grep -E 'sudo (-n )?"\$HELPER_PATH"' "$WB" | grep -vc '"\$HELPER_
     "every helper invocation names the active environment"
 ok "primary isolation, device, namespace, resource, and share-mount invariants"
 
-# USB sharing is opt-in: the flag must reach the helper, the raw-usbfs bind and
-# its DeviceAllow must exist only inside the usb branch of the full boot path,
-# a failed access grant must stop the box, and stop must revoke the host ACLs.
-assert_has "$(grep -A30 'local boot_args=(boot)' "$WB")" '--usb' "usb boot flag plumbed"
-assert_eq 1 "$(grep -c -- '--bind=/dev/bus/usb' "$TMP/helper.bash")" "raw usbfs bind count"
-assert_eq 1 "$(grep -c -- 'char-usb_device rw' "$TMP/helper.bash")" "usb DeviceAllow count"
-assert_has "$(grep -A3 'usb_grant; then' "$TMP/helper.bash")" 'power_off' "failed usb grant stops the box"
-assert_has "$(grep -A2 '^power_off()' "$TMP/helper.bash")" 'usb_revoke' "stop revokes usb ACLs"
-ok "usb sharing stays opt-in, helper-validated, and cleaned up on stop"
+# --usb is gone: whole-bus sharing must not come back in any form.
+parser_fails start --usb
+assert_has "$(run_parser start --usb 2>&1 || true)" "--usb was removed; share devices with 'waterbox share usb'" \
+    "--usb points to share usb"
+assert_eq 0 "$(grep -cE 'char-usb_device|char-ttyUSB|char-ttyACM|--bind=/dev/bus/usb|usb_grant|WATERBOX_USB' "$TMP/helper.bash" "$WB" | awk -F: '{s+=$NF} END {print s}')" \
+    "no whole-bus USB sharing remains"
+assert_has "$(awk '/^power_off\(\)/,/^}/' "$TMP/helper.bash")" 'device_revoke' "stop revokes gamepad ACLs"
+ok "whole-bus --usb is removed"
 
 # Missing readiness may trigger an automatic retry only with Waterbox's separate
 # host marker; deleting the in-box marker alone must never authorize a wipe.
@@ -1097,8 +1134,8 @@ ok "environment resolution, cross-environment picker and delete safeguards"
 # plugins with their own properties) and never the host's Pulse socket.
 assert_has "$(run_parser start --audio)" "CALL:start" "start accepts --audio"
 assert_has "$(run_parser restart --gamepad)" "CALL:restart" "restart accepts --gamepad"
-assert_has "$(run_parser start --game)" "gui=1:here=0:audio=1:gamepad=1:x11=0:usb=0" \
-    "--game is display + audio + gamepads, never --x11 or --usb"
+assert_has "$(run_parser start --game)" "gui=1:here=0:audio=1:gamepad=1:x11=0" \
+    "--game is display + audio + gamepads, never --x11"
 parser_fails status --audio
 parser_fails reset --gamepad
 parser_fails share list --audio
@@ -1238,19 +1275,21 @@ assert_eq 0 "$(grep -E 'bind=.*uinput|DeviceAllow=.*uinput' "$TMP/helper.bash" |
 assert_eq 0 "$(grep -cE 'char-input|char-hidraw' "$TMP/helper.bash" || true)" "no whole-major input/hidraw DeviceAllow"
 full_boot=$(awk '/^boot_full\(\)/,/^}/' "$TMP/helper.bash")
 assert_has "$full_boot" 'props+=(--property=DeviceAllow="$n rw")' "each gamepad node is allowed by exact path"
-assert_has "$full_boot" 'devguard_start "${allow_list[@]}" || ! gamepad_grant' "guard runs before access is granted, failure stops the box"
+assert_has "$full_boot" 'devguard_start "${allow_list[@]}" || { [ "$gamepad" = 1 ] && ! gamepad_grant; }' \
+    "the watcher runs before pad access is granted; failure stops the box"
 guard=$(awk '/^    devguard\)/,/^        ;;$/' "$TMP/helper.bash")
 assert_has "$guard" '[ -z "${SUDO_UID:-}" ]' "the guard cannot be driven through sudo"
-assert_has "$guard" '"UDEV - "*)' "the guard re-checks nodes once it listens"
-assert_has "$(awk '/^devguard_drop\(\)/,/^}/' "$TMP/helper.bash")" 'set-property --runtime "$MACHINE_NAME.service"' \
+assert_has "$guard" '"UDEV - "*|ACTION=add|ACTION=remove) devices_reconcile || exit 1 ;;' \
+    "the watcher reconciles once it listens and on every add/remove"
+assert_has "$(awk '/^devallow_edit\(\)/,/^}/' "$TMP/helper.bash")" 'set-property --runtime "$MACHINE_NAME.service"' \
     "the guard narrows the running unit's DeviceAllow"
 assert_has "$(awk '/^devguard_start\(\)/,/^}/' "$TMP/helper.bash")" '--property=BindsTo="$MACHINE_NAME.service"' \
     "the guard lives and dies with its box"
-assert_has "$(awk '/^usb_revoke\(\)/,/^}/' "$TMP/helper.bash")" '/dev/hidraw*' "stop revokes gamepad ACLs"
+assert_has "$(awk '/^device_revoke\(\)/,/^}/' "$TMP/helper.bash")" '/dev/hidraw*' "stop revokes gamepad ACLs"
 assert_has "$(awk '/^power_off\(\)/,/^}/' "$TMP/helper.bash")" 'devguard_clear' "stop removes the guard and its state"
 (
     # devguard_drop rewrites the recorded list and applies all remaining entries.
-    eval "$(awk '/^devguard_drop\(\)/,/^}/' "$TMP/helper.bash")"
+    eval "$(awk '/^devallow_edit\(\)/,/^}/; /^devguard_drop\(\)/,/^}/' "$TMP/helper.bash")"
     DEVGUARD_ALLOW="$TMP/guard-allow" DEVGUARD_PADS="$TMP/guard-pads" MACHINE_NAME=waterbox-2
     printf '%s\n' 'char-pts rw' '/dev/input/event5 rw' '/dev/input/event55 rw' > "$DEVGUARD_ALLOW"
     printf '%s\n' '/dev/input/event5 /sys/a' '/dev/input/event55 /sys/b' > "$DEVGUARD_PADS"
@@ -1270,7 +1309,503 @@ assert_has "$(awk '/^devguard_start\(\)/,/^}/' "$TMP/helper.bash")" 'changed dev
     "a node that changed device before the guard started fails the boot"
 assert_has "$(awk '/^devguard_start\(\)/,/^}/' "$TMP/helper.bash")" 'StartLimitIntervalSec=0' \
     "the guard is never rate-limited into staying down"
+assert_has "$(awk '/^devguard_start\(\)/,/^}/' "$TMP/helper.bash")" '--property=TimeoutStopSec=5' \
+    "a stuck shim in the guard's cgroup does not hold a guard restart"
 ok "gamepads: joysticks only, exact-path access, guarded against minor-number reuse"
+
+# --- USB device shares ------------------------------------------------------------
+# Inside `( … ) || fail` errexit is off, so every check must exit on its own.
+t_ok() { "$@" || { echo "expected success: $*" >&2; exit 1; }; }
+t_no() { ! "$@" || { echo "expected failure: $*" >&2; exit 1; }; }
+t_eq() { [[ "$2" == "$1" ]] || { echo "expected '$1', got '$2'" >&2; exit 1; }; }
+# Fake sysfs: devices under $US/devices, bus links under $US/bus/usb/devices,
+# char-device links under $US/dev/char (like /sys/dev/char).
+US="$TMP/usb-sys"
+usb_fake_dev() {   # port vid pid serial [class] [product]
+    local d="$US/devices/pci0/usb3/$1"
+    mkdir -p "$d" "$US/bus/usb/devices"
+    printf '%s\n' "$2" > "$d/idVendor"; printf '%s\n' "$3" > "$d/idProduct"
+    printf '%s\n' "${5:-00}" > "$d/bDeviceClass"; printf '%s\n' "${6:-Thing}" > "$d/product"
+    if [ -n "$4" ]; then printf '%s\n' "$4" > "$d/serial"; fi
+    ln -sfn "../../../devices/pci0/usb3/$1" "$US/bus/usb/devices/$1"
+}
+usb_fake_node() {   # sysfs dir under $US/devices, maj:min, DEVNAME
+    local d="$US/devices/$1"
+    mkdir -p "$d" "$US/dev/char"
+    printf '%s\n' "$2" > "$d/dev"
+    printf 'MAJOR=%s\nMINOR=%s\nDEVNAME=%s\n' "${2%:*}" "${2#*:}" "$3" > "$d/uevent"
+    ln -sfn "$(realpath "$d")" "$US/dev/char/$2"
+}
+usb_fake_dev 3-7 10c4 ea60 0001 00 "CP2102 USB to UART Bridge Controller"
+usb_fake_node pci0/usb3/3-7 189:105 bus/usb/003/105
+usb_fake_node "pci0/usb3/3-7/3-7:1.0/ttyUSB0/tty/ttyUSB0" 188:0 ttyUSB0
+printf 'ff\n' > "$US/devices/pci0/usb3/3-7/3-7:1.0/bInterfaceClass"
+ln -sfn "../../../devices/pci0/usb3/3-7/3-7:1.0" "$US/bus/usb/devices/3-7:1.0"
+usb_fake_dev 3-8 10c4 ea60 0001                       # an identical clone adapter
+usb_fake_dev 3-1 05e3 0610 "" 09                      # a hub
+usb_fake_dev 3-3 27c6 6584 "" 00 "Goodix MISC"        # no serial
+ln -sfn ../../../devices/pci0/usb3 "$US/bus/usb/devices/usb3"   # a root hub
+
+awk '/^# --- USB device identity/ { c=1 } c && /^# --- end usb identity/ { exit } c { print }' "$WB" > "$TMP/usbid.bash"
+[[ -s "$TMP/usbid.bash" ]] || fail "could not extract the usb identity block"
+(
+    # shellcheck disable=SC1090
+    source "$TMP/usbid.bash"
+    t_ok _usb_valid_rule '10c4:ea60 serial=0001 port=* name=CP2102'
+    t_ok _usb_valid_rule '10c4:ea60 serial=* port=3-7 name=CP2102'
+    t_ok _usb_valid_rule '10c4:ea60 serial= port=3-1.4 name='
+    t_no _usb_valid_rule '10C4:ea60 serial=0001 port=* name=x'      # uppercase hex
+    t_no _usb_valid_rule '10c4:ea60 serial=* port=* name=x'         # would match anything
+    t_no _usb_valid_rule '10c4:ea60 serial=0001 port=* name=a b'    # space in a field
+    t_no _usb_valid_rule '10c4:ea60 serial=0001 port=../x name=x'
+    t_no _usb_valid_rule '10c4:ea60 port=* serial=0001 name=x'      # field order is fixed
+    t_eq '' "$(_usb_rule_field '10c4:ea60 serial= port=3-7 name=x' serial)"
+    t_eq 3-7 "$(_usb_rule_field '10c4:ea60 serial= port=3-7 name=x' port)"
+    t_eq 'CP2102' "$(_usb_rule_field '10c4:ea60 serial=* port=3-7 name=CP2102' name)"
+    t_eq '3-3 3-7 3-8' "$(_usb_devices "$US" | sed 's#.*/##' | LC_ALL=C sort | paste -sd' ')"
+    t_ok _usb_rule_matches '10c4:ea60 serial=0001 port=* name=x' "$US/bus/usb/devices/3-7"
+    t_ok _usb_rule_matches '10c4:ea60 serial=* port=3-7 name=x' "$US/bus/usb/devices/3-7"
+    t_no _usb_rule_matches '10c4:ea60 serial=* port=3-7 name=x' "$US/bus/usb/devices/3-8"
+    t_no _usb_rule_matches '10c4:ea60 serial=0002 port=* name=x' "$US/bus/usb/devices/3-7"
+    t_ok _usb_rule_matches '27c6:6584 serial= port=* name=x' "$US/bus/usb/devices/3-3"
+    t_ok _usb_valid_devname ttyUSB0
+    t_ok _usb_valid_devname bus/usb/003/105
+    t_no _usb_valid_devname ../etc/x
+    t_no _usb_valid_devname /dev/sda
+    t_no _usb_valid_devname 'a//b'
+    t_no _usb_valid_devname bus/./x
+    t_no _usb_valid_devname ''
+) || fail "usb identity: strict rule format, matching and device listing"
+assert_has "$(grep -A1 'declare -f _valid_env_id' "$WB")" '_usb_rule_matches' \
+    "the helper gets the usb identity functions verbatim"
+ok "usb identity: strict rules, vid:pid+serial+port matching, hubs and interfaces skipped"
+usb_fake_node pci0/usb3/3-8 189:106 bus/usb/003/106
+usb_fake_node "pci0/usb3/3-8/3-8:1.0/host0/target0:0:0/0:0:0:0/block/sda" 8:0 sda
+usb_fake_node "pci0/usb3/3-8/3-8:1.0/evil" 240:1 ../etc/x
+awk '/^usb_rules_read\(\)/ { c=1 } c && /^# --- end usb nodes/ { exit } c { print }' "$TMP/helper.bash" > "$TMP/usbnodes.bash"
+[[ -s "$TMP/usbnodes.bash" ]] || fail "could not extract the usb node collection block"
+(
+    # shellcheck disable=SC1090
+    source "$TMP/usbid.bash"; source "$TMP/usbnodes.bash"
+    wb_uid=$(id -u)
+    logger() { :; }
+    R="$TMP/usb-rules"
+    printf '%s\n' '10c4:ea60 serial=* port=3-7 name=CP2102' 'garbage line' \
+        '10c4:ea60 serial=* port=* name=x' > "$R"
+    t_eq '10c4:ea60 serial=* port=3-7 name=CP2102' "$(usb_rules_read "$R")"
+    ln -sfn "$R" "$TMP/usb-rules-link"
+    t_no usb_rules_read "$TMP/usb-rules-link"
+    t_eq '' "$(usb_rules_read "$TMP/usb-rules-missing")"
+    cp7=$(realpath "$US/devices/pci0/usb3/3-7")
+    t_eq "ttyUSB0 188:0 $cp7/3-7:1.0/ttyUSB0/tty/ttyUSB0
+bus/usb/003/105 189:105 $cp7" "$(usb_desired_nodes "$R" "$US")"
+    # A serial rule matches both clones; a disk and a bad DEVNAME never pass.
+    printf '%s\n' '10c4:ea60 serial=0001 port=* name=x' > "$R"
+    nodes=$(usb_desired_nodes "$R" "$US")
+    t_ok grep -q '^bus/usb/003/106 189:106 ' <<< "$nodes"
+    t_no grep -qE '^(sda|\.\./etc/x) ' <<< "$nodes"
+    # A number that now resolves to another device is not offered.
+    ln -sfn "$(realpath "$US/devices/pci0/usb3/3-3")" "$US/dev/char/188:0"
+    t_no grep -q '^ttyUSB0 ' <<< "$(usb_desired_nodes "$R" "$US")"
+    ln -sfn "$cp7/3-7:1.0/ttyUSB0/tty/ttyUSB0" "$US/dev/char/188:0"
+) || fail "usb node collection: owned rules only, char nodes of matching devices only"
+ok "usb node collection: rules file checked, disks/bad names/reused numbers skipped"
+(
+    # shellcheck disable=SC1090
+    source "$TMP/usbid.bash"; source "$TMP/usbnodes.bash"
+    eval "$(awk '/^devallow_edit\(\)/,/^}/; /^usb_reconcile\(\)/,/^}/' "$TMP/helper.bash")"
+    wb_uid=$(id -u) MACHINE_NAME=waterbox-2 WB_CFG="$TMP/usb-cfg"
+    DEVGUARD_ALLOW="$TMP/usb-allow" DEVSTATE_USB="$TMP/usb-state"
+    mkdir -p "$WB_CFG"
+    printf '%s\n' '10c4:ea60 serial=* port=3-7 name=CP2102' > "$WB_CFG/shared_usb"
+    printf '%s\n' 'char-pts rw' > "$DEVGUARD_ALLOW"; rm -f "$DEVSTATE_USB"
+    logger() { :; }
+    # The shim reports the inode it created; a delete passes it back.
+    node_ok() {
+        printf '%s\n' "$*" >> "$TMP/usb-nodes"; printf '%s\n' "$*" >> "$TMP/usb-order"
+        if [[ "$1" == create ]]; then echo "ino=$((1000 + $4))"; fi
+    }
+    box_devnode() { node_ok "$@"; }
+    ok_ctl()   { printf '%s\n' "$*" >> "$TMP/usb-ctl"; printf '%s\n' "$*" >> "$TMP/usb-order"; }
+    fail_set() { printf '%s\n' "$*" >> "$TMP/usb-ctl"; [[ "$1" != set-property ]]; }
+    systemctl() { ok_ctl "$@"; }
+    : > "$TMP/usb-ctl"; : > "$TMP/usb-nodes"
+    t_ok usb_reconcile "$US"
+    t_eq $'char-pts rw\n/dev/char/188:0 rw\n/dev/char/189:105 rw' "$(cat "$DEVGUARD_ALLOW")"
+    t_eq $'create ttyUSB0 188 0\ncreate bus/usb/003/105 189 105' "$(cat "$TMP/usb-nodes")"
+    t_eq 2 "$(wc -l < "$DEVSTATE_USB")"
+    t_eq $'ttyUSB0 188:0 1000\nbus/usb/003/105 189:105 1105' "$(cut -d' ' -f1,2,4 "$DEVSTATE_USB")"
+    # Idempotent: nothing to do the second time.
+    : > "$TMP/usb-ctl"; : > "$TMP/usb-nodes"
+    t_ok usb_reconcile "$US"
+    t_eq '' "$(cat "$TMP/usb-ctl" "$TMP/usb-nodes")"
+    # Unplug: both nodes leave the allowlist in ONE apply, before any node is
+    # deleted (a hung delete must not hold back the narrowing of the others).
+    mv "$US/bus/usb/devices/3-7" "$TMP/usb-unplugged"
+    : > "$TMP/usb-order"
+    t_ok usb_reconcile "$US"
+    t_eq 'char-pts rw' "$(cat "$DEVGUARD_ALLOW")"
+    t_eq $'delete ttyUSB0 188 0 1000\ndelete bus/usb/003/105 189 105 1105' "$(cat "$TMP/usb-nodes")"
+    t_eq $'set-property --runtime waterbox-2.service DeviceAllow= DeviceAllow=char-pts rw\ndelete ttyUSB0 188 0 1000\ndelete bus/usb/003/105 189 105 1105' \
+        "$(cat "$TMP/usb-order")"
+    t_eq 0 "$(wc -l < "$DEVSTATE_USB")"
+    mv "$TMP/usb-unplugged" "$US/bus/usb/devices/3-7"
+    # Creating a node fails (the shim timed out): narrowed back, not recorded, box kept.
+    box_devnode() { printf '%s\n' "$*" >> "$TMP/usb-nodes"; [[ "$1" != create ]] || return 137; }
+    : > "$TMP/usb-ctl"; : > "$TMP/usb-nodes"
+    t_ok usb_reconcile "$US"
+    t_eq 'char-pts rw' "$(cat "$DEVGUARD_ALLOW")"
+    t_eq 0 "$(wc -l < "$DEVSTATE_USB")"
+    t_no grep -q '^stop ' "$TMP/usb-ctl"
+    # The shim ran but reported no inode: treated as a failed create.
+    box_devnode() { printf '%s\n' "$*" >> "$TMP/usb-nodes"; }
+    t_ok usb_reconcile "$US"
+    t_eq 'char-pts rw' "$(cat "$DEVGUARD_ALLOW")"
+    t_eq 0 "$(wc -l < "$DEVSTATE_USB")"
+    box_devnode() { node_ok "$@"; }
+    # A node that cannot be neutralised and removed (box-caused: a read-only /dev, a
+    # stuck shim, the node moved, replaced or deleted) is only logged: access was
+    # narrowed first, every box process is under the device policy, and the box
+    # keeps running. The records go.
+    t_ok usb_reconcile "$US"
+    t_eq 2 "$(wc -l < "$DEVSTATE_USB")"
+    mv "$US/bus/usb/devices/3-7" "$TMP/usb-unplugged"
+    box_devnode() {
+        printf '%s\n' "$*" >> "$TMP/usb-nodes"
+        if [[ "$1" == delete ]]; then echo "devnode: /dev/$2 was moved or replaced" >&2; return 1; fi
+    }
+    : > "$TMP/usb-ctl"
+    t_ok usb_reconcile "$US"
+    t_eq 'char-pts rw' "$(cat "$DEVGUARD_ALLOW")"
+    t_no grep -q '^stop ' "$TMP/usb-ctl"
+    t_eq 0 "$(wc -l < "$DEVSTATE_USB")"
+    box_devnode() { node_ok "$@"; }
+    mv "$TMP/usb-unplugged" "$US/bus/usb/devices/3-7"
+    # Widening fails: nothing recorded, the box keeps running.
+    systemctl() { fail_set "$@"; }
+    : > "$TMP/usb-ctl"; : > "$TMP/usb-nodes"
+    t_ok usb_reconcile "$US"
+    t_eq 0 "$(wc -l < "$DEVSTATE_USB")"
+    t_eq '' "$(cat "$TMP/usb-nodes")"
+    t_no grep -q '^stop ' "$TMP/usb-ctl"
+    # Narrowing fails: the box is stopped and the record is kept (fail closed).
+    systemctl() { ok_ctl "$@"; }
+    t_ok usb_reconcile "$US"
+    systemctl() { fail_set "$@"; }
+    : > "$TMP/usb-ctl"
+    : > "$WB_CFG/shared_usb"
+    t_no usb_reconcile "$US"
+    t_ok grep -qx 'stop waterbox-2.service' "$TMP/usb-ctl"
+    t_eq 2 "$(wc -l < "$DEVSTATE_USB")"
+) || fail "usb reconcile must attach, detach, and fail closed"
+assert_has "$(awk '/^devguard_drop\(\)/,/^}/' "$TMP/helper.bash")" 'devallow_edit "" "$node rw"' \
+    "gamepad removal uses the shared allowlist editor"
+ok "usb reconcile: exact-number allows, live attach/detach, fail-closed narrowing"
+
+devnode=$(awk '/^box_devnode\(\)/,/^}/' "$TMP/helper.bash")
+[[ -n "$devnode" ]] || fail "could not extract box_devnode"
+awk "/<<'DEVNODEPY'/{c=1; next} /^DEVNODEPY\$/{exit} c" <<< "$devnode" > "$TMP/devnode.py"
+python3 -m py_compile "$TMP/devnode.py"
+assert_eq 0 "$(grep -cE 'nsenter|subprocess|os\.exec|os\.system|popen' <<< "$devnode" || true)" \
+    "the node shim never runs a program from the box"
+assert_has "$devnode" 'running && approved_box' "the node shim refuses an unapproved box"
+assert_has "$devnode" 'os.chroot(".")' "the node shim resolves paths inside the box root"
+assert_has "$devnode" 'os.O_NOFOLLOW' "the node shim never follows a planted symlink"
+for bad in '../x' '/dev/sda' 'a//b' 'bus/./x'; do
+    assert_has "$(python3 -I "$TMP/devnode.py" 1 create "$bad" 188 0 1000 1000 - 2>&1 || true)" \
+        "devnode: bad arguments" "the node shim rejects device name '$bad'"
+done
+assert_has "$(python3 -I "$TMP/devnode.py" 1 chmod ttyUSB0 188 0 1000 1000 - 2>&1 || true)" \
+    "devnode: bad arguments" "the node shim rejects an unknown action"
+# A delete names the inode it created; a create names none.
+for args in 'delete ttyUSB0 188 0 1000 1000 -' 'delete ttyUSB0 188 0 1000 1000 12x' \
+            'create ttyUSB0 188 0 1000 1000 12' 'delete ttyUSB0 188 0 1000 1000'; do
+    # shellcheck disable=SC2086
+    assert_has "$(python3 -I "$TMP/devnode.py" 1 $args 2>&1 || true)" \
+        "devnode: bad arguments" "the node shim rejects '$args'"
+done
+py_dev=$(awk "/<<'DEVNODEPY'/{c=1; next} /^DEVNODEPY\$/{exit} c" <<< "$devnode")
+for needle in 'st.st_ino != int(ino)' 'was moved or replaced' 'os.write(1, f"ino={st.st_ino}'; do
+    assert_has "$py_dev" "$needle" "a recorded node must be the inode the shim created: $needle"
+done
+for needle in 'signal.SIG_DFL' 'except BaseException' 'os._exit(' 'st_dev' '/proc/self/ns/mnt'; do
+    assert_has "$devnode" "$needle" "the node shim hardening: $needle"
+done
+for needle in 'signal.SIGPIPE' 'finally:'; do
+    assert_has "$devnode" "$needle" "the node shim hardening: $needle"
+done
+# Own PID as leader: refused before the chroot. With the stderr reader gone the shim
+# must still leave through os._exit (1, or 141 if SIGPIPE ends it) and never traceback.
+sp=$( { python3 -I "$TMP/devnode.py" $$ create ttyUSB0 188 0 1000 1000 - 2>&1 >/dev/null | true
+        echo "${PIPESTATUS[0]}"; } )
+[[ "$sp" == 1 || "$sp" == 141 ]] || fail "the node shim must exit cleanly on a closed stderr (got $sp)"
+assert_has "$(python3 -I "$TMP/devnode.py" $$ create ttyUSB0 188 0 1000 1000 - 2>&1 || true)" \
+    "not in a separate mount namespace" "the node shim refuses a leader in its own mount namespace"
+assert_eq 0 "$(grep -c '_usb_mapped_uid' "$TMP/helper.bash" || true)" "mapped-id helper renamed"
+ok "usb node shim: host code only, chrooted, no symlink following, strict arguments"
+# A box can make the shim block (a FUSE mount over /dev): the shim is bounded, so a
+# hung create fails (and is narrowed back) instead of holding the reconcile lock.
+assert_has "$devnode" 'timeout --signal=TERM --kill-after=2s 5s' "the node shim runs under a deadline"
+(
+    eval "$(sed 's/--kill-after=2s 5s /--kill-after=1s 1s /' <<< "$devnode")"
+    eval "$(awk '/^devguard_paths\(\)/,/^}/' "$TMP/helper.bash")"
+    DEVGUARD_DIR="$TMP/shim-run"; mkdir -p "$DEVGUARD_DIR"; wb_uid=1000 wb_env=2
+    running() { :; }; approved_box() { :; }; _box_mapped_id() { echo 101000; }
+    machinectl() { echo 4242; }; MACHINE_NAME=waterbox-2
+    mkdir -p "$TMP/hang-bin"
+    printf '#!/bin/sh\nexec sleep 30\n' > "$TMP/hang-bin/python3"; chmod +x "$TMP/hang-bin/python3"
+    PATH="$TMP/hang-bin:$PATH"
+    start=$SECONDS
+    t_no box_devnode create ttyUSB0 188 0
+    t_ok test $((SECONDS - start)) -lt 5
+) || fail "a hung node shim must be killed and reported as a failure"
+# Removed nodes are neutralised like devtmpfs does (owner 0:0, mode 0) through a host
+# /proc/self/fd handle opened before the chroot, so a hard link the box kept to the
+# inode cannot open the number once another device reuses it.
+py_body=$(awk "/<<'DEVNODEPY'/{c=1; next} /^DEVNODEPY\$/{exit} c" <<< "$devnode")
+before_chroot=${py_body%%os.chroot(\".\")*}
+assert_has "$before_chroot" 'procfd = os.open("/proc/self/fd"' "the shim opens its procfs handle before the chroot"
+assert_has "$before_chroot" 'hostdev = os.stat("/dev").st_dev' "the shim records the host /dev before setns"
+for needle in 'os.O_PATH | os.O_NOFOLLOW' 'os.chmod(str(lf), 0, dir_fd=procfd)' \
+              'os.chown(str(lf), 0, 0, dir_fd=procfd)' 'st_rdev' 'is the host /dev'; do
+    assert_has "$py_body" "$needle" "the node shim neutralises before unlink: $needle"
+done
+neutral=${py_body%%os.unlink(*}
+assert_has "$neutral" 'os.chmod(str(lf), 0, dir_fd=procfd)' "the inode is neutralised before it is unlinked"
+# Owner first: once the inode is 0:0 (unmapped in the box) box root can no longer
+# chmod its hard link, so no interleaving leaves a box-owned, re-chmoddable node.
+owner_first=${neutral%%os.chmod(str(lf), 0, dir_fd=procfd)*}
+assert_has "$owner_first" 'os.chown(str(lf), 0, 0, dir_fd=procfd)' "the inode is chowned to 0:0 before chmod 0"
+# A shim stuck in an unkillable syscall outlives timeout. It must not hold the devices
+# lock (fd 9 closed), and a second shim must fail at once on the per-box shim lock.
+assert_has "$devnode" 'flock -n "$DEVNODE_LOCK" timeout' "the node shim holds its own lock, never waiting for it"
+assert_has "$devnode" '9>&-' "the node shim does not inherit the devices lock"
+(
+    # shellcheck disable=SC1090
+    source "$TMP/usbid.bash"; source "$TMP/usbnodes.bash"
+    eval "$devnode"
+    eval "$(awk '/^devguard_paths\(\)/,/^}/; /^devallow_edit\(\)/,/^}/; /^usb_reconcile\(\)/,/^}/' "$TMP/helper.bash")"
+    DEVGUARD_DIR="$TMP/stuck-run"; mkdir -p "$DEVGUARD_DIR"; wb_uid=1000 wb_env=2
+    devguard_paths
+    running() { :; }; approved_box() { :; }; _box_mapped_id() { echo 101000; }
+    machinectl() { echo 4242; }; MACHINE_NAME=waterbox-2; logger() { :; }
+    systemctl() { printf '%s\n' "$*" >> "$TMP/stuck-ctl"; }
+    mkdir -p "$TMP/stuck-bin"
+    printf '#!/bin/sh\necho ran >> "%s"\n' "$TMP/stuck-ran" > "$TMP/stuck-bin/python3"; chmod +x "$TMP/stuck-bin/python3"
+    PATH="$TMP/stuck-bin:$PATH"
+    WB_CFG="$TMP/stuck-cfg"; mkdir -p "$WB_CFG"
+    printf '%s\n' '10c4:ea60 serial=* port=3-7 name=CP2102' > "$WB_CFG/shared_usb"
+    printf '%s\n' 'char-pts rw' '/dev/char/188:9 rw' > "$DEVGUARD_ALLOW"
+    printf '%s\n' 'ttyUSB9 188:9 /gone 7' > "$DEVSTATE_USB"
+    flock "$DEVNODE_LOCK" sleep 20 & holder=$!
+    sleep 0.3
+    start=$SECONDS
+    t_no box_devnode delete ttyUSB9 188 9 7
+    t_ok usb_reconcile "$US"                            # the delete fails: logged only
+    t_ok test $((SECONDS - start)) -lt 3
+    t_no test -e "$TMP/stuck-ran"                       # no shim ran
+    t_eq 'char-pts rw' "$(cat "$DEVGUARD_ALLOW")"       # the stale entry was narrowed first
+    t_no grep -q '^stop ' "$TMP/stuck-ctl"
+    t_eq 0 "$(wc -l < "$DEVSTATE_USB")"                 # record dropped
+    # A create while the shim lock is busy fails fast and is narrowed back.
+    : > "$DEVSTATE_USB"; : > "$TMP/stuck-ctl"
+    t_ok usb_reconcile "$US"
+    kill "$holder"
+    t_no test -e "$TMP/stuck-ran"
+    t_eq 'char-pts rw' "$(cat "$DEVGUARD_ALLOW")"
+    t_eq 0 "$(wc -l < "$DEVSTATE_USB")"
+    t_no grep -q '^stop ' "$TMP/stuck-ctl"
+) || fail "a stuck node shim must not block revocation: later shims fail fast"
+(
+    # A shim that leaves an orphan (stuck in a syscall no signal ends) behind keeps
+    # whatever fds it inherited. Nothing a caller waits on for EOF may be among them:
+    # its output goes through files, so the reconcile still finishes and records.
+    # shellcheck disable=SC1090
+    source "$TMP/usbid.bash"; source "$TMP/usbnodes.bash"
+    eval "$devnode"
+    eval "$(awk '/^devguard_paths\(\)/,/^}/; /^devallow_edit\(\)/,/^}/; /^usb_reconcile\(\)/,/^}/' "$TMP/helper.bash")"
+    DEVGUARD_DIR="$TMP/orphan-run"; mkdir -p "$DEVGUARD_DIR"; wb_uid=1000 wb_env=2
+    devguard_paths
+    running() { :; }; approved_box() { :; }; _box_mapped_id() { echo 101000; }
+    machinectl() { echo 4242; }; MACHINE_NAME=waterbox-2; logger() { :; }
+    systemctl() { :; }
+    mkdir -p "$TMP/orphan-bin"
+    printf '#!/bin/sh\nsleep 30 &\necho $! >> "%s"\necho ino=42\necho "devnode: note" >&2\n' "$TMP/orphan-pids" \
+        > "$TMP/orphan-bin/python3"
+    chmod +x "$TMP/orphan-bin/python3"
+    PATH="$TMP/orphan-bin:$PATH"
+    WB_CFG="$TMP/orphan-cfg"; mkdir -p "$WB_CFG"
+    printf '%s\n' '10c4:ea60 serial=* port=3-7 name=CP2102' > "$WB_CFG/shared_usb"
+    printf '%s\n' 'char-pts rw' > "$DEVGUARD_ALLOW"; : > "$DEVSTATE_USB"
+    start=$SECONDS
+    t_ok usb_reconcile "$US" 2> "$TMP/orphan-err"
+    elapsed=$((SECONDS - start))
+    xargs kill < "$TMP/orphan-pids" 2>/dev/null
+    t_ok test "$elapsed" -lt 5
+    # The first create is recorded; its orphan keeps the shim lock, so the second
+    # fails at once and is narrowed back.
+    t_eq 'ttyUSB0 188:0 42' "$(cut -d' ' -f1,2,4 "$DEVSTATE_USB")"
+    t_eq $'char-pts rw\n/dev/char/188:0 rw' "$(cat "$DEVGUARD_ALLOW")"
+    t_ok grep -q 'devnode: note' "$TMP/orphan-err"     # the shim's messages still reach stderr
+    t_eq 0 "$(ls "$DEVGUARD_DIR" | grep -c devnode-out || true)"   # output files removed
+) || fail "an orphaned node shim must not hold the reconcile on an output pipe"
+ok "usb node shim: bounded run time, removed inodes neutralised, host /dev refused, stuck shims isolated"
+
+(
+    eval "$(awk '/^devguard_paths\(\)/,/^}/; /^devices_reconcile\(\)/,/^}/' "$TMP/helper.bash")"
+    DEVGUARD_DIR="$TMP/usb-run"; mkdir -p "$DEVGUARD_DIR"; wb_uid=1000 wb_env=2
+    devguard_recheck() { echo pads >> "$TMP/usb-rec"; }
+    usb_reconcile() { echo usb >> "$TMP/usb-rec"; }
+    : > "$TMP/usb-rec"; t_ok devices_reconcile; t_eq '' "$(cat "$TMP/usb-rec")"   # no watcher state
+    : > "$DEVGUARD_DIR/devallow-1000-2"
+    t_ok devices_reconcile; t_eq usb "$(cat "$TMP/usb-rec")"
+    : > "$DEVGUARD_DIR/pads-1000-2"; : > "$TMP/usb-rec"
+    t_ok devices_reconcile; t_eq $'pads\nusb' "$(cat "$TMP/usb-rec")"
+    usb_reconcile() { return 1; }
+    t_no devices_reconcile
+    t_ok test -e "$DEVGUARD_DIR/devices-1000-2.lock"
+    # A lock that is never released fails the reconcile instead of hanging it.
+    eval "$(awk '/^devices_reconcile\(\)/,/^}/' "$TMP/helper.bash" | sed 's/flock -w 30 9/flock -w 1 9/')"
+    usb_reconcile() { echo usb >> "$TMP/usb-rec"; }
+    flock "$DEVGUARD_DIR/devices-1000-2.lock" sleep 20 & holder=$!
+    sleep 0.3; : > "$TMP/usb-rec"
+    t_no devices_reconcile
+    kill "$holder"
+    t_eq '' "$(cat "$TMP/usb-rec")"
+) || fail "devices_reconcile: pads first, then usb, under the per-box lock"
+assert_has "$(awk '/^devices_reconcile\(\)/,/^}/' "$TMP/helper.bash")" 'flock -w 30 9 || exit 1' \
+    "a reconcile waits for the lock only so long"
+(
+    # Without the recorded list there is nothing safe to apply (DeviceAllow= plus one
+    # entry would drop tun/pts/fuse): refuse without touching the unit.
+    eval "$(awk '/^devallow_edit\(\)/,/^}/' "$TMP/helper.bash")"
+    DEVGUARD_ALLOW="$TMP/no-such-allow" MACHINE_NAME=waterbox-2
+    systemctl() { echo called >> "$TMP/noallow-ctl"; }
+    t_no devallow_edit "/dev/char/188:0 rw"
+    t_no devallow_edit "" "/dev/char/188:0 rw"
+    t_no test -e "$TMP/noallow-ctl"
+) || fail "devallow_edit must refuse when the recorded list is missing"
+assert_has "$(awk '/^devguard_clear\(\)/,/^}/' "$TMP/helper.bash")" 'flock -w 30 9' "state is cleared under the lock"
+assert_eq 0 "$(grep -c -- '--subsystem-match' <<< "$guard" || true)" "the watcher sees every subsystem"
+# The loop runs in the guard's main process, so a failed reconcile ends the guard at
+# once (systemd restarts it) instead of waiting for udevadm's next write.
+assert_has "$guard" 'done < <(udevadm monitor --udev --property)' "the watcher loop is the guard's main process"
+assert_eq 0 "$(grep -c '| while' <<< "$guard" || true)" "the watcher loop is not a pipeline subshell"
+# A stale state from a box that died without power_off must not reach a new boot,
+# the state is written under the lock, and the lock file itself is never removed.
+for fn in boot_full boot_min; do
+    body=$(awk "/^$fn\\(\\)/,/^}/" "$TMP/helper.bash")
+    pre=${body%%systemd-run --unit=\"\$MACHINE_NAME\"*}
+    [[ "$pre" != "$body" ]] || fail "$fn: no box systemd-run found"
+    assert_has "$pre" 'devguard_clear' "$fn clears stale device state before the box starts"
+done
+assert_has "$(awk '/^devguard_start\(\)/,/^}/' "$TMP/helper.bash")" 'flock -w 30 9' "the boot writes device state under the lock"
+assert_eq 0 "$(awk '/^devguard_clear\(\)/,/^}/' "$TMP/helper.bash" | grep 'rm ' | grep -c 'DEVGUARD_LOCK' || true)" \
+    "the lock file is never deleted"
+assert_has "$(awk '/^boot_min\(\)/,/^}/' "$TMP/helper.bash")" 'devguard_start' \
+    "unattended boots start the watcher too"
+assert_has "$(awk '/^devguard_start\(\)/,/^}/' "$TMP/helper.bash")" ': > "$DEVSTATE_USB"' \
+    "each boot starts with an empty usb record"
+assert_has "$(awk '/^devguard_clear\(\)/,/^}/' "$TMP/helper.bash")" '"$DEVSTATE_USB"' "stop removes the usb record"
+sync_verb=$(awk '/^    usb-sync\)/,/^        ;;$/' "$TMP/helper.bash")
+assert_has "$sync_verb" 'approved_box' "usb-sync refuses an unapproved box"
+assert_has "$sync_verb" 'devices_reconcile || exit 1' "usb-sync reconciles under the lock"
+users_verb=$(awk '/^    usb-users\)/,/^        ;;$/' "$TMP/helper.bash")
+assert_has "$users_verb" '_usb_valid_rule "$rule"' "usb-users validates its rule"
+# In-use checks run no box code: nsenter --all does not join the box's device cgroup
+# or seccomp, so a replaced /bin/sh could open what the box itself cannot.
+share_users_verb=$(awk '/^    share-users\)/,/^        ;;$/' "$TMP/helper.bash")
+assert_has "$users_verb" 'box_proc_users dev' "usb-users checks from the host"
+assert_has "$share_users_verb" 'box_proc_users path' "share-users checks from the host"
+assert_eq 0 "$(grep -c nsenter <<< "$users_verb$share_users_verb" || true)" "in-use checks never enter the box"
+# Box code the helper starts runs under the box's device policy: each nsenter of the
+# box is started through in_box_cgroup, which moves only the child into a leaf
+# cgroup of the box unit and runs nothing when that fails.
+assert_eq 0 "$(grep -B1 -E '^[[:space:]]*nsenter ' "$TMP/helper.bash" | grep -E '^[[:space:]]*(timeout|in_box_cgroup)' | grep -vc in_box_cgroup || true)" \
+    "every helper nsenter joins the box's cgroup"
+assert_eq 2 "$(grep -cE '^[[:space:]]*in_box_cgroup timeout ' "$TMP/helper.bash")" "both box entries use in_box_cgroup"
+(
+    eval "$(awk '/^in_box_cgroup\(\)/,/^}/' "$TMP/helper.bash" | sed "s|/sys/fs/cgroup|$TMP/cg|")"
+    MACHINE_NAME=waterbox-2
+    systemctl() { echo /waterbox.slice/waterbox-2.service; }
+    mkdir -p "$TMP/cg/waterbox.slice/waterbox-2.service"
+    child=$(in_box_cgroup sh -c 'echo $$')
+    t_eq "$child" "$(cat "$TMP/cg/waterbox.slice/waterbox-2.service/helper/cgroup.procs")"
+    t_ok test "$child" != "$BASHPID"
+    rm -rf "$TMP/cg/waterbox.slice/waterbox-2.service/helper"
+    mkdir -p "$TMP/cg/waterbox.slice/waterbox-2.service/helper/cgroup.procs"
+    t_no in_box_cgroup touch "$TMP/cg-ran" 2>/dev/null   # cannot join: runs nothing
+    t_no test -e "$TMP/cg-ran"
+    systemctl() { :; }
+    t_no in_box_cgroup touch "$TMP/cg-ran" 2>/dev/null   # unknown cgroup: runs nothing
+    t_no test -e "$TMP/cg-ran"
+) || fail "box code the helper runs must join the box's cgroup first"
+ok "box code the helper runs is under the box's device policy"
+procusers=$(awk '/^box_proc_users\(\)/,/^}/' "$TMP/helper.bash")
+assert_has "$procusers" 'cgroup.procs' "in-use checks list the box unit's cgroup"
+assert_has "$procusers" 'timeout --signal=TERM --kill-after=' "in-use checks are bounded"
+awk "/<<'USERSPY'/{c=1; next} /^USERSPY\$/{exit} c" <<< "$procusers" > "$TMP/users.py"
+python3 -m py_compile "$TMP/users.py"
+(
+    # Fake cgroup tree (the payload in a child cgroup) and /proc: pid 501 holds the
+    # "device" (/dev/null stands in), 502 works inside the share, 503 is elsewhere.
+    C="$TMP/fake-cg"; P="$TMP/fake-proc"
+    mkdir -p "$C/payload/system.slice" "$P"
+    printf '501\n' > "$C/cgroup.procs"; printf '502\n503\n' > "$C/payload/system.slice/cgroup.procs"
+    for p in 501 502 503; do
+        mkdir -p "$P/$p/fd"; printf 'Name:\tx\nNSpid:\t%s\t%s\n' "$p" "$((p - 400))" > "$P/$p/status"
+        ln -s /home/u "$P/$p/cwd"; ln -s / "$P/$p/root"
+    done
+    printf 'esptool\n' > "$P/501/comm"; printf 'bash\n' > "$P/502/comm"; printf 'x\033]y\n' > "$P/503/comm"
+    ln -s /dev/null "$P/501/fd/3"; ln -s "$TMP" "$P/503/fd/4"
+    ln -sfn /home/u/workspace/proj/src "$P/502/cwd"; ln -s /home/u/workspace/project "$P/503/fd/5"
+    null=$(stat -L -c '%t:%T' /dev/null); null="$((16#${null%:*})):$((16#${null#*:}))"
+    t_eq '101 esptool' "$(python3 -I "$TMP/users.py" "$C" "$P" dev "$null")"
+    t_eq '' "$(python3 -I "$TMP/users.py" "$C" "$P" dev 189:105)"
+    t_eq '102 bash' "$(python3 -I "$TMP/users.py" "$C" "$P" path /home/u/workspace/proj)"
+    t_no python3 -I "$TMP/users.py" "$TMP/no-cgroup" "$P" dev 1:3
+    t_no python3 -I "$TMP/users.py" "$C" "$P" path relative
+) || fail "in-use checks: host-side pid/fd matching over the box's cgroup"
+cli_usb=$(awk '/^_print_usb_in_use\(\)/,/^}/' "$WB"); cli_share=$(awk '/^_print_share_in_use\(\)/,/^}/' "$WB")
+assert_has "$cli_usb" 'Could not check whether the device is in use' "a failed usb in-use check is reported"
+assert_has "$cli_share" 'Could not check whether the folder is in use' "a failed share in-use check is reported"
+ok "usb watcher: every boot, every event, one locked reconcile; usb-sync and usb-users"
+
+awk '/^# --- USB device shares \(CLI\)/ { c=1 } c && /^# --- end usb cli/ { exit } c { print }' "$WB" > "$TMP/usbcli.bash"
+[[ -s "$TMP/usbcli.bash" ]] || fail "could not extract the usb CLI block"
+(
+    # shellcheck disable=SC1090
+    source "$TMP/usbid.bash"; source "$TMP/usbcli.bash"
+    WB_SYSFS="$US"
+    t_eq 'CP2102_USB_to_UART_Bridge_Controller' "$(_usb_sanitize 'CP2102 USB to UART Bridge Controller')"
+    t_ok _usb_serial_generic "$US/bus/usb/devices/3-7" "$US"      # 0001
+    t_ok _usb_serial_generic "$US/bus/usb/devices/3-3" "$US"      # no serial
+    usb_fake_dev 3-9 1234 5678 A9K2Q7 00 Pad
+    t_no _usb_serial_generic "$US/bus/usb/devices/3-9" "$US"
+    usb_fake_dev 3-10 1234 5678 A9K2Q7 00 Pad                     # same serial on a clone
+    t_ok _usb_serial_generic "$US/bus/usb/devices/3-9" "$US"
+    rm "$US/bus/usb/devices/3-10"
+    t_eq '10c4:ea60 serial=0001 port=3-7 name=CP2102_USB_to_UART_Bridge_Controller' \
+        "$(_usb_rule_for "$US/bus/usb/devices/3-7" 1)"
+    t_eq '10c4:ea60 serial=0001 port=* name=CP2102_USB_to_UART_Bridge_Controller' \
+        "$(_usb_rule_for "$US/bus/usb/devices/3-7" 0)"
+    printf 'bad serial\n' > "$US/devices/pci0/usb3/3-9/serial"   # unstorable: pin the port
+    t_eq '1234:5678 serial=* port=3-9 name=Pad' "$(_usb_rule_for "$US/bus/usb/devices/3-9" 0)"
+    t_eq '10c4:ea60:0001:3-7' "$(_usb_rule_id '10c4:ea60 serial=0001 port=3-7 name=x')"
+    mkdir -p "$US/devices/pci0/usb3/3-9/3-9:1.0" "$US/devices/pci0/usb3/3-9/3-9:1.1"
+    echo 03 > "$US/devices/pci0/usb3/3-9/3-9:1.0/bInterfaceClass"
+    echo fe > "$US/devices/pci0/usb3/3-9/3-9:1.1/bInterfaceClass"
+    echo 01 > "$US/devices/pci0/usb3/3-9/3-9:1.1/bInterfaceSubClass"
+    t_eq $'HID (keyboard, mouse or security key)\nfirmware update (DFU)' "$(_usb_risky "$US/bus/usb/devices/3-9")"
+    t_eq '' "$(_usb_risky "$US/bus/usb/devices/3-7")"           # vendor-specific only
+    USB_SHARE_LIST="$TMP/usb-list"
+    printf '%s\n' '10c4:ea60 serial=0001 port=3-7 name=x' > "$USB_SHARE_LIST"
+    t_eq '10c4:ea60 serial=0001 port=3-7 name=x' "$(_usb_find_rule 10c4:ea60:0001:3-7)"
+    t_no _usb_find_rule '10c4:ea60:0001:*'
+    t_ok _usb_connected '10c4:ea60 serial=0001 port=3-7 name=x'
+    t_no _usb_connected '10c4:ea60 serial=0001 port=3-9 name=x'
+) || fail "usb CLI: rule building, generic serials, risky interfaces, lookup"
+ok "usb CLI: rules built from sysfs, generic serials pinned, risky interfaces flagged"
 
 # Tab completion covers every command, subcommand and option, including options
 # placed before the command, --env values, and the gaming/device flags.

@@ -248,33 +248,104 @@ an escape route.
 Avoid desktop-specific policy such as “Cinnamon does X, KDE does Y.” Detect the
 actual socket/protocol or use a universal fallback.
 
-### USB sharing is explicit opt-in and shared, not moved
+### USB devices are shared by name, live, and guarded
 
-`--usb` (on `start`/`restart`) binds `/dev/bus/usb` (raw usbfs for libusb tools)
-plus the ttyUSB/ttyACM serial nodes present at boot. The binds are the host's
-own device nodes, so devices remain simultaneously usable on the host;
-concurrency limits are per-device (USB interface claiming, serial port
-contention), not imposed by Waterbox.
+`waterbox share usb` saves device rules per environment in `shared_usb`, one line
+`<vid>:<pid> serial=<serial|*> port=<port|*> name=<label>`. Entry identity (for `detach`
+and duplicates) is `vid:pid:serial:port`; `serial=*` is allowed only with a pinned port. The
+rules are always active: every boot, including autostart and wake, no boot flag.
+Devices stay usable on the host; Waterbox shares them, it does not move them.
 
 Rules for this feature:
 
-- Never enable it by default and never persist it; it applies to the current
-  boot only, like the display flags.
-- `DevicePolicy=closed` stays; USB adds only explicit `DeviceAllow` entries
-  (`char-usb_device`, and `char-ttyUSB`/`char-ttyACM` only when such nodes
-  exist at boot).
-- Inside the user namespace the nodes belong to an unmapped owner, so the
-  helper grants access with an ACL for the host UID that container UID 1000
-  maps to, applied only after a successful boot. A failed grant stops the box.
-- Stop revokes those ACLs (skipped under the identity map of unsafe mode, where
-  UID 1000 is normally the real host user). The globs are fixed host `/dev`
-  paths on kernel-managed devtmpfs; no caller input reaches them.
-- Print a warning when enabling: the box gets raw access to every attached USB
-  device and could reprogram one or talk to a plugged-in security key.
-- Hotplug is partial by design: raw usbfs devices plugged in later appear in
-  the live directory bind but lack the ACL until the next `--usb` boot; serial
-  nodes plugged in later are not bound at all. Do not add udev hooks or a
-  device manager without a new design decision.
+- No whole-bus sharing. `--usb` was removed on purpose; it errors and points to
+  `waterbox share usb`. Do not reintroduce it or any whole-class allow
+  (`char-usb_device`, `char-ttyUSB`, `char-ttyACM`).
+- The file is user-writable and only selects among devices actually attached;
+  the helper refuses a symlink or foreign-owned file, drops malformed lines
+  (`_usb_valid_rule`), and decides nodes from sysfs (`usb_desired_nodes`).
+- `<machine>-devguard.service` is the per-box device watcher for every boot. It
+  reconciles when it starts listening and on every udev add/remove of any
+  subsystem. `usb-sync` (CLI after add/detach) runs the same reconcile; both
+  serialise on `/run/waterbox/devices-<uid>-<env>.lock`.
+- Reconcile order is fixed: stale nodes first (narrow the allowlist for ALL of them
+  in one `devallow_edit` call, then neutralise and delete their nodes, then update
+  the records), then new nodes (widen, then create, then record). A narrowing
+  failure stops the box (fail closed; only systemd failing can cause it, nothing
+  in the box can). A node that cannot be neutralised and removed is only logged
+  and its record dropped: its number is already narrowed and every box process,
+  including box code the helper starts (`in_box_cgroup`), is under the device
+  policy, so a leftover node opens nothing, even after the host reuses its number.
+  Nothing the box does to its own `/dev` stops the box. A widening or creation
+  failure only logs and retries next reconcile. Narrowing everything before the first delete matters:
+  the box can make a node shim hang, and that must not delay another revocation.
+- Each record is `<name> <maj:min> <sysfs identity> <inode>`: the create shim
+  reports the inode of the node it made (`ino=<n>`), and a delete removes only
+  that inode, still at its name, a character device of the recorded number. A
+  recorded node that the box moved, replaced or removed (box root can hard-link it
+  elsewhere and unlink the name; the inode would live on) is left alone and
+  logged. A record without an inode cannot occur (the state is cleared at every
+  boot); the shim would refuse it.
+- The lock wait is bounded (`flock -w 30`). A lock timeout is a failed reconcile,
+  not a reason to stop the box: the watcher exits at once (its loop runs in the
+  unit's main process, not a pipeline subshell), `Restart=always` brings it back
+  and it reconciles again; `usb-sync` reports the failure.
+- `devallow_edit` applies nothing when the recorded list is missing (cleared for a
+  new boot): `DeviceAllow=` plus a few entries would drop tun/pts/fuse.
+- State lifecycle: `devallow-*`, `pads-*` and `usb-*` belong to one boot. Every boot
+  path (`boot_full`, `boot_min`) clears them with `devguard_clear` before the box's
+  `systemd-run`, because a box that died without `power_off` (a crash, a poweroff
+  from inside) leaves them behind and they must never be applied to the new unit.
+  Clearing (a boot fails if it cannot) and `devguard_start` both hold the lock. The lock file
+  `devices-*.lock` is never deleted: a holder may still have it open, and a new
+  file would admit a second holder.
+- Allows are exact `/dev/char/<maj>:<min> rw` entries only, through the single
+  allowlist editor `devallow_edit` (shared with gamepads).
+- Nodes are created and removed by the host-only shim `box_devnode`, which
+  `setns`es into the box mount namespace, chroots to the box root and walks
+  `/dev` with `O_NOFOLLOW`. Never run a box binary as host root for this, and
+  never `nsenter -m` without `--all`. The shim refuses when a walked `/dev`
+  component or the node itself is on a different mount (`st_dev`) than `/dev`,
+  when the box's `/dev` is the host's `/dev` (its `st_dev`, read before `setns`:
+  box root can bind the host's `/dev/dri` over its own `/dev`), and when the
+  leader's mount namespace equals the helper's own (PID reuse).
+- A shim can get stuck for good. Box root can make its filesystem calls block (FUSE
+  on its own `/dev` passes the `st_dev` checks), even in an uninterruptible syscall
+  that `timeout` cannot end, so the 5 s deadline is no promise that the shim exits.
+  The real guarantee: narrowing never waits on a shim. The shim runs with the
+  devices lock's fd 9 closed, and holds its own per-box lock
+  `/run/waterbox/devnode-<uid>-<env>.lock` for its whole life (an orphan keeps
+  it), taken with `flock -n`. After a stuck shim every node creation or deletion
+  fails at once (a create is narrowed back; a delete, already narrowed, is logged and the
+  box keeps running), while allowlist changes through `systemctl` keep working. Never let a shim
+  inherit the devices lock or wait for the shim lock. Its stdout and stderr go to
+  files in `/run/waterbox` that `box_devnode` copies out after it returns: an
+  orphan keeps every fd it inherited, so a pipe (a `$(…)` around the call) would
+  never see EOF and the reconcile would hang holding the devices lock. The guard unit has
+  `TimeoutStopSec=5`, so an orphaned shim in its cgroup cannot hold a guard
+  restart for the default 90 s.
+- Removed nodes are neutralised before `unlink`, like devtmpfs does: owner `0:0`,
+  mode `0`, in that order (chown first, SIGTERM blocked across both). Box root can
+  hard-link a node we made, and its number may later belong to a keyboard or
+  security key; once the inode is `0:0` (unmapped in the box) box root cannot
+  change its mode, so a chmod racing ours cannot win. The leaf is opened `O_PATH|O_NOFOLLOW`, must be a
+  character device, and is changed through a host `/proc/self/fd` directory handle
+  opened before the chroot (acts on that inode, never on a name the box can swap,
+  and never opens the device). A new node is re-opened the same way and must have
+  the requested number before it is given to box uid 1000.
+- **No Python import after chroot; every exit via `os._exit`.** After the chroot
+  `sys.path` points into the box, so an uncaught exception would import the
+  box's `traceback.py` as host root. Any future shim resets SIGINT/SIGPIPE to
+  default before entering, runs all post-chroot work under a `BaseException`
+  guard, writes errors with `os.write` (never `print`), and leaves only through
+  `os._exit`. `box_devnode` and `mount_into_box` both follow this.
+- No host permission entries are used, so nothing lingers on host nodes. Open
+  handles survive detach and unplug until the box closes them.
+- `usb-users` and `share-users` (the detach warnings) run no box code. They list
+  the pids in the box unit's cgroup (`cgroup.procs`, recursively) and compare
+  `/proc/<pid>/fd/*` by device number (`usb-users`) or the box-relative path of
+  cwd, root and open files (`share-users`) from the host, under `timeout`. A
+  failure means "unknown": the CLI says it could not check, then detaches.
 
 ### Audio goes through a sandboxed Pulse bridge
 
@@ -338,7 +409,7 @@ pick a dead X11 display.
 ### `--game` is a fixed bundle
 
 `--game` = `--gui` + `--audio` + `--gamepad` (GPU is already the default). It
-never includes `--x11` or `--usb`, which stay separate explicit decisions, and
+never includes `--x11`, which stays a separate explicit decision, and
 the audio/gamepad warnings still print. Like the flags it bundles, it applies
 to one boot only — except in a gaming environment (below).
 
@@ -375,7 +446,7 @@ Ordinary environments are unchanged and stay light.
   boot if any node changed device before the guard runs.
 - Each node gets its own `--bind` and exact-path `DeviceAllow`; never the
   `char-input`/`hidraw` majors (unsafe-mode root could otherwise mknod a keyboard).
-- ACLs like `--usb`, granted after a successful boot, revoked on stop.
+- Host permission ACLs are granted after a successful boot and revoked on stop (`device_revoke`).
 - `/dev/uinput` is never passed: a virtual keyboard could type into the host
   session. Steam Input virtual pads do not work; native controller support does.
 - The box gets `SDL_JOYSTICK_DISABLE_UDEV=1`; no udev database is synthesized.
@@ -391,7 +462,8 @@ Ordinary environments are unchanged and stay light.
   list is applied before it is recorded; if `set-property` fails the guard stops
   the box (fail closed). `StartLimitIntervalSec=0` keeps a crashing guard
   restarting. The guard refuses to run through sudo. A guard that cannot start
-  fails the boot.
+  fails the boot. The guard is the device watcher that runs for every boot
+  (see USB devices above); removal goes through `devallow_edit`.
 - Per boot, never persisted (except that a gaming environment boots with `--game`
   every time), never used by autostart or wake. Hotplugged
   controllers need another `--gamepad` boot.
@@ -618,7 +690,7 @@ Split of responsibilities:
 
 Autostart is opt-in (`waterbox autostart on`): one fixed host unit, generated by the
 helper, runs `waterbox-helper autostart --user <uid>` after `network-online.target`.
-It always boots the secure mode, without GUI or USB. A box that only boots in
+It always boots the secure mode, without GUI, audio or gamepads; saved USB shares still attach. A box that only boots in
 explicit unsafe mode simply fails to autostart. Do not add an unsafe or GUI variant.
 
 - The unit has `DefaultDependencies=no` and `Type=simple`. A target waits for every
@@ -723,6 +795,10 @@ reset may request interactive sudo because those operations are inherently broad
 - Do not reintroduce a broad sudo credential cache.
 - The helper’s generated version marker must remain tied to the main script so it
   refreshes after relevant edits.
+- The helper starts with `cd /`, and every `python3` it runs uses `-I`. sudo keeps
+  the caller's working directory, and Python puts the script's directory (for
+  `python3 -`, the cwd) first on `sys.path`: without both, a `ctypes.py` in the
+  directory uid 1000 ran `sudo` from is imported as root.
 
 ### Namespace entry
 
@@ -736,6 +812,19 @@ nsenter --target "$leader" --all ...
 Never enter only the mount namespace. A guest-controlled binary running with host
 PID/network/IPC namespaces could reach host processes or abstract sockets even if
 filesystem mounts look isolated.
+
+`--all` is still not the box: it joins namespaces only, not the box unit's cgroup
+(its device policy) nor nspawn's seccomp filter. So every helper entry into the box
+(`run_in_approved_box`, `run_tmux`) goes through `in_box_cgroup`, which first moves
+only the child into the leaf cgroup `<box unit>/helper` (host-root owned; the box
+cannot write it), then execs `timeout … nsenter --all`. The box's device policy
+and limits then cover it, and a node or hard link box root kept opens nothing the
+box itself cannot. If the cgroup cannot be joined, nothing runs and that operation
+fails; the box keeps running. Run box code only where running it is the point
+(tmux, schedule repair, DNS repair). A check that only needs to look at the box
+(which processes use a share or a device) reads the host's cgroupfs and `/proc`
+from the host and runs nothing from the box; see `box_proc_users`. Not covered:
+nspawn's seccomp filter still does not apply to helper-started box code.
 
 Non-interactive namespace entries also need finite `timeout`/kill deadlines. The
 guest controls `/bin/sh`, `tmux`, `getent`, and every other in-rootfs executable;
@@ -751,7 +840,7 @@ service-unit device policy. The transient host unit must therefore set:
 - `DevicePolicy=closed`;
 - explicit access for PTYs, `/dev/net/tun`, and `/dev/fuse`;
 - DRM access only when `/dev/dri` is intentionally bound;
-- gamepad nodes only by exact path, under the device guard (see above).
+- gamepad nodes only by exact path, and USB nodes only as exact `/dev/char/<maj>:<min>`, both under the device watcher (see above).
 
 This is critical. Without the closed device policy, a retained capability such as
 `CAP_MKNOD` can become useful for creating a host block-device node and mounting
@@ -809,6 +898,7 @@ Important areas in `waterbox`:
 | Sessions/TUI | `_pick_session`, `_session_rows`, `attach_session`, chooser/task-manager helpers |
 | Update | `_spawn_update_check`, `_update_notice`, `self_update` |
 | Lifecycle | `start_sandbox`, `_env_up`, `stop_sandbox`, `restart_sandbox`, `reset_sandbox` |
+| USB shares | `_usb_valid_rule`, `usb_desired_nodes`, `usb_reconcile`, `box_devnode`, `box_proc_users`, `devices_reconcile`, `manage_usb` |
 | Audio / gamepads | helper `collect_audio_mount`, `collect_gamepad_nodes`, `devguard_*`, verb `devguard`; guest `configure_audio_units` |
 | Status/resources | `status_sandbox`, helper `resource_status` |
 | Privileged boundary | `install_helper` and its `HELPER` heredoc |
@@ -1047,14 +1137,19 @@ Before considering a security change complete, inspect these regressions:
 - device policy is closed with only intended devices allowed;
 - shares are ID-mapped and `nosuid,nodev`;
 - Wayland mode has no X11 socket unless explicitly requested;
-- every `nsenter` of guest-controlled code uses `--all`;
+- every `nsenter` of guest-controlled code uses `--all` and starts through
+  `in_box_cgroup` (`cat /proc/<pid>/cgroup` of a helper-started tmux shows
+  `…/<box unit>/helper`);
 - rootfs writes cannot follow a guest-planted symlink outside `JAIL_ROOT`;
 - failed home preservation cannot proceed to reset deletion;
 - a failed live share does not remain persisted;
 - status works with and without a TTY;
 - a memory-hog process can be OOM-killed without systemd intentionally stopping
   the whole unit;
-- host `stop` still recovers a box that cannot create more processes.
+- host `stop` still recovers a box that cannot create more processes;
+- no whole-class USB `DeviceAllow`; `box_devnode` runs no box binary;
+- host-side checks (`usb-users`, `share-users`) run no box code and no `nsenter`;
+- the helper starts with `cd /` and every helper `python3` has `-I`.
 
 ## Known intentional limitations
 
@@ -1068,10 +1163,9 @@ Before considering a security change complete, inspect these regressions:
   change the guest identity as a small compatibility fix; that requires a
   separately designed migration.
 - A saturated `TasksMax` may block new in-box sessions; recover from the host.
-- USB sharing covers devices present at boot; hotplugged devices need another
-  `--usb` boot for access (raw usbfs) or for the bind itself (serial nodes).
-  The `--usb` serial nodes have no minor-number reuse guard yet (the gamepad
-  guard could cover them).
+- A device faking a saved identity is passed to the box. A reflashable shared
+  device can re-enumerate as a keyboard to the host. Boxes started before 1.24
+  need one restart for USB shares.
 - Gamepads cover controllers present at boot. A controller that shares a HID
   device with a keyboard collection is not passed at all. A host seat change (fast user
   switching) can reset device ACLs; boot again with `--gamepad`.

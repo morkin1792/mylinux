@@ -4,7 +4,7 @@
 
 set -e
 
-WATERBOX_VERSION="1.23"
+WATERBOX_VERSION="1.24"
 
 # Absolute path to this script, recorded so the shell-completion snippet can fall
 # back to it when 'waterbox' isn't on $PATH (e.g. run by ./waterbox, or moved).
@@ -257,11 +257,6 @@ EOF
 # GPU (/dev/dri) is shared, not exclusive, so it's bound by default; --no-gpu off.
 WATERBOX_GUI="${WATERBOX_GUI:-auto}"
 WATERBOX_NO_GPU="${WATERBOX_NO_GPU:-0}"
-# USB: off by default because it hands the box raw access to EVERY attached USB
-# device (reflash a dongle, talk to a security key, …). --usb binds /dev/bus/usb
-# (raw usbfs — adb, dfu-util, any libusb tool) plus ttyUSB/ttyACM serial nodes
-# present at boot. Devices stay shared with the host, not moved into the box.
-WATERBOX_USB="${WATERBOX_USB:-0}"
 # Audio: the host's PipeWire socket only (never the Pulse socket, whose clients can
 # load modules into the host server). The box is still an unrestricted PipeWire
 # client: microphone, all audio, and PipeWire's plugin factories.
@@ -318,6 +313,7 @@ _use_env() {
     JAIL_ROOT="$ENV_DIR/root"
     SHARE_LIST="$ENV_DIR/shared_paths"
     PENDING_SHARE_LIST="$ENV_DIR/shared_paths.pending"
+    USB_SHARE_LIST="$ENV_DIR/shared_usb"
     GUI_ENV_FILE="$ENV_DIR/gui_env"       # user-side diagnostic copy; helper derives its own trusted env
     GUI_BINDS_FILE="$ENV_DIR/gui_binds"   # --bind spec lines the helper validates at boot
     BOOTSTRAP_IN_PROGRESS="$ENV_DIR/bootstrap-in-progress"
@@ -390,8 +386,55 @@ _use_env 0
 _ensure_user_config() {
     mkdir -p "$ENV_DIR"
     touch "$SHARE_LIST"
+    touch "$USB_SHARE_LIST"
 }
 
+
+# --- USB device identity (shared verbatim with the root helper via declare -f) --
+# A saved USB share is one line of $ENV_DIR/shared_usb:
+#   <vid>:<pid> serial=<serial|*> port=<port|*> name=<label>
+# Fixed field order, no spaces inside fields. serial=* only with a pinned port.
+_usb_rule_field() {   # <rule> serial|port|name
+    local v=" ${1#* }"
+    v=${v#* "$2"=}
+    printf '%s' "${v%% *}"
+}
+_usb_valid_rule() {
+    local re='^[0-9a-f]{4}:[0-9a-f]{4} serial=(\*|[A-Za-z0-9._:-]{0,64}) port=(\*|[0-9]+-[0-9]+(\.[0-9]+)*) name=[A-Za-z0-9._:-]{0,64}$'
+    [[ "$1" =~ $re ]] || return 1
+    if [ "$(_usb_rule_field "$1" serial)" = '*' ] && [ "$(_usb_rule_field "$1" port)" = '*' ]; then
+        return 1
+    fi
+    return 0
+}
+_usb_rule_matches() {   # <rule> <usb device dir>
+    local rule="$1" dev="$2" serial port
+    [ "$(cat "$dev/idVendor" 2>/dev/null):$(cat "$dev/idProduct" 2>/dev/null)" = "${rule%% *}" ] || return 1
+    serial=$(_usb_rule_field "$rule" serial)
+    port=$(_usb_rule_field "$rule" port)
+    if [ "$serial" != '*' ] && [ "$(cat "$dev/serial" 2>/dev/null)" != "$serial" ]; then return 1; fi
+    if [ "$port" != '*' ] && [ "${dev##*/}" != "$port" ]; then return 1; fi
+    return 0
+}
+# Attached USB devices, one sysfs directory per line. Root hubs (usbN) and
+# interfaces (N-P:C.I) do not match the name pattern; hubs (class 09) are skipped.
+_usb_devices() {   # [sysfs root]
+    local sys="${1:-/sys}" d
+    for d in "$sys"/bus/usb/devices/*; do
+        [[ "${d##*/}" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ ]] || continue
+        [ -f "$d/idVendor" ] || continue
+        [ "$(cat "$d/bDeviceClass" 2>/dev/null)" != 09 ] || continue
+        printf '%s\n' "$d"
+    done
+}
+# A kernel DEVNAME the helper may create under the box's /dev: relative, plain
+# components, never . or .. (it comes from sysfs, but root still checks it).
+_usb_valid_devname() {
+    [[ "$1" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || return 1
+    case "/$1/" in */./*|*/../*) return 1 ;; esac
+    return 0
+}
+# --- end usb identity
 # --- Logging ---
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     L_BLUE=$'\e[34m'; L_GREEN=$'\e[32m'; L_YELLOW=$'\e[33m'; L_RED=$'\e[31m'; L_OFF=$'\e[0m'
@@ -527,7 +570,7 @@ ${C_HEAD}waterbox v$WATERBOX_VERSION${C_OFF} — isolated Arch sandbox (systemd-
 AI agents in bypass mode without exposing your machine. Ships with Claude Code
 and Codex; inside the box, run ${C_CMD}claude${C_OFF} or ${C_CMD}codex${C_OFF}.
 
-${C_HEAD}Usage:${C_OFF} ${C_CMD}waterbox${C_OFF} [command] [args] [--env <name>] [--gui|--no-gui|--x11] [--no-gpu] [--usb]
+${C_HEAD}Usage:${C_OFF} ${C_CMD}waterbox${C_OFF} [command] [args] [--env <name>] [--gui|--no-gui|--x11] [--no-gpu]
   Bare '${C_CMD}waterbox${C_OFF}' boots the box and attaches.   ${C_DIM}Ctrl-b d = detach · exit = end session${C_OFF}
   ${C_DIM}Gaming: --game (= --gui --audio --gamepad), e.g. 'waterbox start --env gaming --game'.${C_OFF}
 
@@ -583,7 +626,7 @@ EOF
 # top-level help stays short and points here.
 help_start() {
     cat <<EOF
-${C_HEAD}Usage:${C_OFF} ${C_CMD}waterbox start${C_OFF} [<session> | --here] [--env <name>] [--gui|--no-gui|--x11] [--no-gpu] [--usb] [--audio] [--gamepad] [--game]
+${C_HEAD}Usage:${C_OFF} ${C_CMD}waterbox start${C_OFF} [<session> | --here] [--env <name>] [--gui|--no-gui|--x11] [--no-gpu] [--audio] [--gamepad] [--game]
 
 Boot the box if it isn't already up, then attach to a tmux session inside it. This
 is the default command, so a bare '${C_CMD}waterbox${C_OFF}' does exactly the same thing. Sessions
@@ -605,12 +648,6 @@ outlive your terminal: ${C_CMD}Ctrl-b d${C_OFF} detaches (it keeps running), '${
   ${C_CMD}--x11${C_OFF}             Also expose X11/Xwayland. On Wayland this is deliberately
                      separate from --gui because X11 can observe/control other X clients.
   ${C_CMD}--no-gpu${C_OFF}           Don't bind /dev/dri into the box.
-  ${C_CMD}--usb${C_OFF}              Share USB with the box: /dev/bus/usb (adb, dfu-util and other
-                     libusb tools) plus ttyUSB/ttyACM serial ports present at boot.
-                     Devices stay usable on the host at the same time. SECURITY:
-                     the box gets raw access to EVERY attached USB device — it
-                     could reflash a dongle or talk to a plugged-in security key.
-                     Serial ports plugged in later need 'waterbox restart --usb'.
   ${C_CMD}--audio${C_OFF}            Sound out and in, through a sandboxed Pulse bridge on the
                      host (never your PipeWire or Pulse socket itself). SECURITY:
                      the box can record your microphone, hear all host audio, and
@@ -624,7 +661,7 @@ outlive your terminal: ${C_CMD}Ctrl-b d${C_OFF} detaches (it keeps running), '${
                      connected later needs 'waterbox restart --gamepad'.
   ${C_CMD}--game${C_OFF}             Gaming boot: --gui (Wayland, plus an X server of the box's
                      own for X11-only programs like Steam) + --audio + --gamepad.
-                     Not --x11 and not --usb. The audio and gamepad warnings apply.
+                     Not --x11. The audio and gamepad warnings apply.
 
 ${C_HEAD}GUI apps: ON by default on Wayland, OFF by default on X11${C_OFF}
 Forwarding the display into the box lets an agent open a browser or any GUI app
@@ -674,7 +711,7 @@ to check the interrupted work, then carries on. After a clean stop nothing is re
 ${C_HEAD}Autostart${C_OFF} ${C_DIM}(off by default)${C_OFF}
 Boots the box together with the host, so the restore happens with nobody there,
 and the resumed agents keep working unattended. It always uses the secure mode and
-never forwards GUI, USB, audio or gamepads; restart with those flags when you are back. A share that
+never forwards GUI, audio or gamepads (saved USB shares still attach); restart with those flags when you are back. A share that
 cannot be mounted at boot keeps the box down, as it would for a manual start.
 The host's boot never waits for it. If your home is not there yet (an encrypted
 volume you unlock later, over SSH for example), it checks once a minute and boots
@@ -754,7 +791,7 @@ EOF
 }
 help_share() {
     cat <<EOF
-${C_HEAD}Usage:${C_OFF} ${C_CMD}waterbox share${C_OFF} [add <path> | detach <path> | list]
+${C_HEAD}Usage:${C_OFF} ${C_CMD}waterbox share${C_OFF} [add <path> | detach <path> | list] | share usb [add [vid:pid[:serial]] | detach <id> | list]
 
 Expose a host directory inside the box's ~/workspace. For safety 'add' allows only
 a directory inside your home (e.g. a project subdir) or a folder you own under
@@ -765,10 +802,19 @@ for future starts.
 A leading ~ is expanded to your home. 'detach' only unmounts — it never deletes files.
 If a path is literally named like an option, put ${C_CMD}--${C_OFF} before it.
 
-  ${C_DIM}(no args)${C_OFF}      Open the live manager (a add · d detach · q quit).
+  ${C_DIM}(no args)${C_OFF}      Choose folders or USB devices, then open that manager.
   ${C_CMD}add <path>${C_OFF}     Share a directory.
   ${C_CMD}detach <path>${C_OFF}  Stop sharing it (unmount only).
   ${C_CMD}list${C_OFF}           List shared directories.
+  ${C_CMD}usb${C_OFF}               Open the USB device manager (a add · d detach · q quit).
+  ${C_CMD}usb add [id]${C_OFF}      Share a USB device: pick an attached one, or give vid:pid[:serial].
+                    It attaches now and whenever it is plugged in, on every boot of
+                    this environment, and stays usable on the host. If its serial is
+                    generic you are offered to pin it to its USB port. SECURITY: the
+                    box can detach the host's driver for it and use it directly, or
+                    reflash it.
+  ${C_CMD}usb detach <id>${C_OFF}   Stop sharing (id = vid:pid:serial:port from 'share usb list').
+  ${C_CMD}usb list${C_OFF}          List shared USB devices and whether they are connected.
 EOF
 }
 
@@ -3440,7 +3486,7 @@ _env_delete() {
     fi
     if [ "$id" = 0 ]; then
         # Env 0's files sit beside the global ones in ~/.waterbox; remove only its own.
-        rm -f -- "$SHARE_LIST" "$PENDING_SHARE_LIST" "$GUI_ENV_FILE" "$GUI_BINDS_FILE" \
+        rm -f -- "$SHARE_LIST" "$PENDING_SHARE_LIST" "$USB_SHARE_LIST" "$GUI_ENV_FILE" "$GUI_BINDS_FILE" \
             "$ENV_DIR/xauth" "$BOOTSTRAP_IN_PROGRESS"
     elif [ -L "$ENV_DIR" ] || ! sudo rm -rf -- "$ENV_DIR"; then
         log_warn "Deleted the rootfs, but could not remove $ENV_DIR; remove it by hand."
@@ -3616,7 +3662,7 @@ _env_up() {
     if is_running; then
         _require_running_mode_match
         if [ "${CLI_BOOT_FLAG_USED:-0}" = 1 ]; then
-            log_warn "Display/GPU/USB/audio/gamepad flags are boot-time settings; this running box keeps its current settings. Use 'waterbox restart' with the desired flags to change them."
+            log_warn "Display/GPU/audio/gamepad flags are boot-time settings; this running box keeps its current settings. Use 'waterbox restart' with the desired flags to change them."
         fi
     fi
     [ "$WATERBOX_UNSAFE_HOST_ROOT" = 1 ] && warn_unsafe_host_root
@@ -3687,10 +3733,6 @@ _env_up() {
         log_info "Sandbox already running, attaching..."
         [ "$WATERBOX_GUI" = "1" ] && [ ! -s "$GUI_BINDS_FILE" ] \
             && log_warn "GUI binds are set at boot — 'waterbox restart --gui' to enable them."
-        if [ "$WATERBOX_USB" = "1" ] \
-           && ! systemctl show "$MACHINE_NAME.service" -p DeviceAllow 2>/dev/null | grep -q 'usb_device'; then
-            log_warn "USB binds are set at boot — 'waterbox restart --usb' to enable them."
-        fi
         if [ "$WATERBOX_GAMEPAD" = "1" ] \
            && ! systemctl show "$MACHINE_NAME.service" -p DeviceAllow 2>/dev/null | grep -qE '/dev/(input|hidraw)'; then
             log_warn "Gamepads are set at boot — 'waterbox restart --gamepad' to enable them."
@@ -3742,12 +3784,6 @@ _env_up() {
         local boot_args=(boot)
         [ "$WATERBOX_GUI" = "1" ] && boot_args+=(--gui)
         [ "$WATERBOX_NO_GPU" = "1" ] && boot_args+=(--no-gpu)
-        if [ "$WATERBOX_USB" = "1" ]; then
-            command -v setfacl >/dev/null 2>&1 \
-                || log_error "--usb needs setfacl (package 'acl') to grant the box access to device nodes."
-            log_warn "--usb: the box gets raw access to EVERY attached USB device — it could reflash a dongle or talk to a plugged-in security key."
-            boot_args+=(--usb)
-        fi
         if [ "$WATERBOX_AUDIO" = "1" ]; then
             log_warn "--audio: the box can record your microphone, hear all host audio, and change or reroute your sound devices. It reaches your sound server only through a sandboxed Pulse bridge."
             boot_args+=(--audio)
@@ -3919,7 +3955,7 @@ manage_autostart() {   # on | off | status (default)
             ensure_helper
             log_warn "Autostart: environment '$(_env_label)' will boot with the host, and chats that were mid-task when the host went down continue on their own, with nobody watching them."
             run_priv autostart-enable || log_error "Could not enable autostart."
-            log_success "Autostart on for '$(_env_label)': it boots with the host (secure mode, no GUI/USB/audio/gamepad) and restores its sessions after an unexpected shutdown."
+            log_success "Autostart on for '$(_env_label)': it boots with the host (secure mode, no GUI/audio/gamepad; saved USB shares still attach) and restores its sessions after an unexpected shutdown."
             ;;
         off)
             ensure_helper
@@ -4191,8 +4227,12 @@ WATERBOX_IO_WEIGHT="$WATERBOX_IO_WEIGHT"
 EOF
         # The environment identity, verbatim from this script, so the helper derives
         # exactly the machine name, veth, subnet and paths the CLI expects.
-        declare -f _valid_env_id _env_ids_apply _env_dir_for
+        declare -f _valid_env_id _env_ids_apply _env_dir_for \
+            _usb_rule_field _usb_valid_rule _usb_rule_matches _usb_devices _usb_valid_devname
         cat <<'HELPER'
+# sudo keeps the caller's working directory. Leave it before any verb runs, so no
+# relative path and no interpreter search path (Python's sys.path[0]) points there.
+cd / || exit 1
 HW_ETC="/etc/systemd/system"
 TASK_ETC="/etc/systemd/system"      # inside the rootfs ($JAIL_ROOT$TASK_ETC)
 TASK_MSG_DIR="/etc/waterbox"        # inside the rootfs (schedule-command messages)
@@ -4306,6 +4346,25 @@ require_unsafe_rootfs() {
         return 3
     fi
 }
+# Run "$@" in a leaf cgroup under the box unit, so the box's device policy (and its
+# limits) cover the box code the helper starts. Entering the box's namespaces does
+# not join its cgroup; without this a box binary started by the helper could open
+# any node box root kept, including one whose number the host has since reused.
+# Only the child moves; the helper itself stays where it is. Runs nothing when the
+# cgroup cannot be joined.
+in_box_cgroup() {
+    local cg
+    cg=$(systemctl show "$MACHINE_NAME.service" -p ControlGroup --value 2>/dev/null)
+    case "$cg" in /?*) ;; *) echo "helper: the box's cgroup is unknown" >&2; return 3 ;; esac
+    cg="/sys/fs/cgroup$cg/helper"
+    mkdir -p "$cg" 2>/dev/null \
+        || { echo "helper: could not create the box's helper cgroup" >&2; return 3; }
+    (
+        echo "$BASHPID" > "$cg/cgroup.procs" \
+            || { echo "helper: could not join the box's cgroup" >&2; exit 3; }
+        exec "$@"
+    )
+}
 run_in_approved_box() {
     local leader
     running && approved_box \
@@ -4315,7 +4374,7 @@ run_in_approved_box() {
     # Every executable in the rootfs is guest-controlled. Namespace entry prevents
     # escape, but without a deadline a replaced /bin/sh could still hang start,
     # schedule cleanup, DNS repair, or share operations forever.
-    timeout --signal=TERM --kill-after=2s 30s \
+    in_box_cgroup timeout --signal=TERM --kill-after=2s 30s \
         nsenter --target "$leader" --all --setuid 0 --setgid 0 "$@"
 }
 
@@ -4459,10 +4518,11 @@ mount_into_box() {
         || { echo "helper: refusing to mount into an unapproved legacy box" >&2; return 3; }
     leader=$(machinectl show "$MACHINE_NAME" -p Leader --value 2>/dev/null)
     [ -n "$leader" ] && [ "$leader" != 0 ] || return 3
-    python3 - "$leader" "$source" "$target" "$host_uid" "$CONTAINER_WORKSPACE" <<'PY'
+    python3 -I - "$leader" "$source" "$target" "$host_uid" "$CONTAINER_WORKSPACE" <<'PY'
 import ctypes
 import errno
 import os
+import signal
 import stat
 import sys
 
@@ -4482,6 +4542,9 @@ if not (target.startswith(workspace + "/")
         or target in allowed_gui
         or target.startswith("/tmp/.X11-unix/X")):
     raise SystemExit("idmap mount: target is outside Waterbox mount locations")
+# A signal must not raise inside the chroot (see the guard at the end).
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.unshare.argtypes = (ctypes.c_int,)
@@ -4604,12 +4667,11 @@ def make_userns(source_uid, source_gid, target_uid, target_gid):
         os.waitpid(pid, 0)
     return nsfd
 
-fds = []
+code = 1
 try:
     source_fd = os.open(
         source, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW,
     )
-    fds.append(source_fd)
     source_stat = os.fstat(source_fd)
     if not (stat.S_ISDIR(source_stat.st_mode)
             or stat.S_ISREG(source_stat.st_mode)
@@ -4635,7 +4697,6 @@ try:
         ),
         "open_tree",
     )
-    fds.append(mount_fd)
 
     userns_fd = 0
     mount_attrs = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV
@@ -4649,7 +4710,6 @@ try:
         userns_fd = make_userns(
             host_uid, source_stat.st_gid, target_uid, target_gid,
         )
-        fds.append(userns_fd)
         mount_attrs |= MOUNT_ATTR_IDMAP
 
     # A shared project is data, not a device bridge or a host privilege carrier.
@@ -4669,7 +4729,6 @@ try:
         f"/proc/{leader}/root",
         os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC,
     )
-    fds.extend((mountns_fd, root_fd))
     checked(libc.setns(mountns_fd, CLONE_NEWNS), "setns(container mount namespace)")
 
     # Resolve every target component relative to the container root. Even absolute
@@ -4681,7 +4740,6 @@ try:
         target.lstrip("/"),
         os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW,
     )
-    fds.append(target_fd)
     target_stat = os.fstat(target_fd)
     if stat.S_ISLNK(target_stat.st_mode):
         raise OSError(errno.ELOOP, "bind target is a symlink")
@@ -4695,15 +4753,18 @@ try:
         ),
         "move_mount",
     )
-except OSError as e:
-    print(f"idmap mount: {e}", file=sys.stderr)
-    raise SystemExit(1)
+    code = 0
+# Nothing may escape uncaught after the chroot: sys.path then resolves inside the
+# box, and the default excepthook (or print's lazy imports) would import box code as
+# root. Report with os.write and leave without interpreter shutdown.
+except BaseException as e:
+    try:
+        msg = f"idmap mount: {e}\n" if isinstance(e, OSError) else "idmap mount: unexpected error\n"
+        os.write(2, msg.encode(errors="replace"))
+    except BaseException:
+        pass
 finally:
-    for fd in reversed(fds):
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+    os._exit(code)
 PY
 }
 
@@ -4792,6 +4853,9 @@ boot_min() {
     ensure_slice \
         || { echo "helper: could not set up the shared waterbox.slice resource limits" >&2; return 3; }
     _nspawn_supports_raf && raf=(--restrict-address-families="AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET")
+    # Device state of an earlier boot that ended without power_off.
+    devguard_clear \
+        || { echo "helper: could not clear the previous boot's device state" >&2; return 3; }
     # Same device-cgroup lockdown as boot_full: private users are the primary
     # boundary, while the closed device policy remains defense in depth.
     systemd-run --unit="$MACHINE_NAME" --collect --service-type=notify \
@@ -4816,53 +4880,33 @@ boot_min() {
         power_off || true
         return 3
     fi
+    GAMEPAD_NODES=(); GAMEPAD_IDS=()
+    if ! devguard_start "/dev/net/tun rwm" "char-pts rw" "/dev/fuse rwm"; then
+        echo "helper: could not start the device watcher; stopping the box" >&2
+        power_off || true
+        return 3
+    fi
     sleep 3   # let networkd bring host0 up inside before we hit the network
 }
-# --- USB sharing (--usb) --------------------------------------------------------
-# Bind-mounted device nodes are the same inode on both sides, so the host keeps
-# full use of every shared device. Inside the user namespace the nodes appear
-# owned by an unmapped uid; container uid 1000 can only open them through the
-# permission bits it can satisfy. Grant exactly that: an ACL for the host uid
-# that container uid 1000 maps to (identity in the explicit unsafe mode). The
-# globs are fixed host /dev paths on kernel-managed devtmpfs — no caller input,
-# and the guest cannot plant symlinks there.
-_usb_mapped_uid() {
+# Container uid/gid 1000 as the host sees it: bind-mounted device nodes appear owned
+# by an unmapped id, so grants (ACLs) go to this host id.
+_box_mapped_id() {   # uid|gid → the host id that the box's id 1000 maps to
     local leader base
     leader=$(machinectl show "$MACHINE_NAME" -p Leader --value 2>/dev/null)
     [ -n "$leader" ] && [ "$leader" != 0 ] || return 1
-    read -r _ base _ < "/proc/$leader/uid_map" || return 1
+    read -r _ base _ < "/proc/$leader/${1}_map" || return 1
     echo $((base + 1000))
 }
-usb_grant() {
-    # ponytail: nodes hotplugged while the box runs keep default perms until the
-    # next 'restart --usb'; add a udev hook if live replug ever matters.
-    local uid n granted=0
-    command -v setfacl >/dev/null 2>&1 \
-        || { echo "helper: setfacl not found — install the 'acl' package for --usb" >&2; return 1; }
-    uid=$(_usb_mapped_uid) || return 1
-    for n in /dev/bus/usb/*/* /dev/ttyUSB* /dev/ttyACM*; do
-        [ -c "$n" ] || continue
-        # A device unplugged mid-boot must not abort the whole start; only a
-        # real ACL failure (e.g. noacl mount) on a still-present node is fatal.
-        setfacl -m "u:$uid:rw" "$n" || { [ -c "$n" ] || continue; return 1; }
-        granted=$((granted + 1))
-    done
-    [ "$granted" -gt 0 ] || echo "helper: --usb: no USB device nodes to grant" >&2
-    return 0
-}
-usb_revoke() {
-    # Best-effort: without cleanup a later unrelated container could be picked
-    # into the same uid range and inherit the grant. ACLs also vanish on unplug
-    # or host reboot, so failures here are not fatal.
+# Best-effort: remove the gamepad ACLs this box was granted. Without cleanup a later
+# unrelated container could be picked into the same uid range and inherit them.
+# ACLs also vanish on unplug or host reboot, so failures here are not fatal.
+device_revoke() {
     local uid n
     running || return 0
-    uid=$(_usb_mapped_uid 2>/dev/null) || return 0
-    # Identity map (unsafe mode): uid 1000 is normally the real host user — leave
-    # that user's own device ACLs alone.
+    uid=$(_box_mapped_id uid 2>/dev/null) || return 0
     [ "$uid" != 1000 ] || return 0
     command -v setfacl >/dev/null 2>&1 || return 0
-    for n in /dev/bus/usb/*/* /dev/ttyUSB* /dev/ttyACM* \
-             /dev/input/event* /dev/input/js* /dev/hidraw*; do
+    for n in /dev/input/event* /dev/input/js* /dev/hidraw*; do
         [ -c "$n" ] || continue
         setfacl -x "u:$uid" "$n" 2>/dev/null || true
     done
@@ -4924,16 +4968,67 @@ gamepad_grant() {
     local uid n
     command -v setfacl >/dev/null 2>&1 \
         || { echo "helper: setfacl not found — install the 'acl' package for --gamepad" >&2; return 1; }
-    uid=$(_usb_mapped_uid) || return 1
+    uid=$(_box_mapped_id uid) || return 1
     for n in "${GAMEPAD_NODES[@]}"; do
         setfacl -m "u:$uid:rw" "$n" || { [ -c "$n" ] || continue; return 1; }
     done
 }
+# --- USB shares (helper side) -----------------------------------------------------
+# The saved rules are a user-writable file read by root: refuse a symlink or a file
+# the user does not own (as collect_gui_mounts does), and keep only lines in the
+# exact format. The rules only select among attached devices; the nodes come from
+# sysfs.
+usb_rules_read() {   # <file>
+    local f="$1" line
+    if [ ! -e "$f" ] && [ ! -L "$f" ]; then return 0; fi
+    if [ -L "$f" ] || [ ! -f "$f" ] || [ "$(stat -c %u "$f" 2>/dev/null)" != "$wb_uid" ]; then
+        echo "helper: refusing unsafe USB share list $f" >&2
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        if _usb_valid_rule "$line"; then printf '%s\n' "$line"; fi
+    done < "$f"
+    return 0
+}
+# Every character node the kernel made for one USB device: its usbfs node and the
+# nodes of its interfaces (tty, hidraw, video, ...). Disks are never passed. A
+# number is offered only while /sys/dev/char still names this very device.
+usb_device_nodes() {   # <usb device dir> [sysfs root]
+    local sys="${2:-/sys}" dev f dir mm name
+    dev=$(realpath -e "$1" 2>/dev/null) || return 0
+    while IFS= read -r -d '' f; do
+        dir=${f%/dev}
+        case "$dir/" in */block/*) continue ;; esac
+        mm=$(cat "$f" 2>/dev/null) || continue
+        [[ "$mm" =~ ^[0-9]+:[0-9]+$ ]] || continue
+        [ "$(realpath -e "$sys/dev/char/$mm" 2>/dev/null)" = "$dir" ] || continue
+        name=$(sed -n 's/^DEVNAME=//p' "$dir/uevent" 2>/dev/null | head -n1)
+        if ! _usb_valid_devname "$name"; then
+            logger -t waterbox "usb: skipping $dir: unexpected device name" 2>/dev/null || true
+            continue
+        fi
+        printf '%s %s %s\n' "$name" "$mm" "$dir"
+    done < <(find "$dev" -name dev -type f -print0 2>/dev/null | LC_ALL=C sort -z)
+}
+usb_desired_nodes() {   # <rules file> [sysfs root]
+    local sys="${2:-/sys}" rules=() r d
+    mapfile -t rules < <(usb_rules_read "$1")
+    [ "${#rules[@]}" -gt 0 ] || return 0
+    while IFS= read -r d; do
+        for r in "${rules[@]}"; do
+            if _usb_rule_matches "$r" "$d"; then usb_device_nodes "$d" "$sys"; break; fi
+        done
+    done < <(_usb_devices "$sys")
+}
+# --- end usb nodes
 # Root-only state for the device guard (see the devguard verb).
 DEVGUARD_DIR="/run/waterbox"
 devguard_paths() {
     DEVGUARD_ALLOW="$DEVGUARD_DIR/devallow-$wb_uid-$wb_env"
     DEVGUARD_PADS="$DEVGUARD_DIR/pads-$wb_uid-$wb_env"
+    DEVSTATE_USB="$DEVGUARD_DIR/usb-$wb_uid-$wb_env"
+    DEVGUARD_LOCK="$DEVGUARD_DIR/devices-$wb_uid-$wb_env.lock"
+    DEVNODE_LOCK="$DEVGUARD_DIR/devnode-$wb_uid-$wb_env.lock"
 }
 # Record the unit's complete DeviceAllow list and the passed nodes with the
 # identity they had when they were selected, then start the guard that narrows
@@ -4943,35 +5038,56 @@ devguard_start() {   # args = the DeviceAllow values the unit was started with
     local i
     devguard_paths
     install -d -m 0700 -o root -g root "$DEVGUARD_DIR" || return 1
-    printf '%s\n' "$@" > "$DEVGUARD_ALLOW" || return 1
-    : > "$DEVGUARD_PADS" || return 1
-    for i in "${!GAMEPAD_NODES[@]}"; do
-        [ "$(_char_devpath "${GAMEPAD_NODES[$i]}")" = "${GAMEPAD_IDS[$i]}" ] \
-            || { echo "helper: ${GAMEPAD_NODES[$i]} changed device during the boot" >&2; return 1; }
-        printf '%s %s\n' "${GAMEPAD_NODES[$i]}" "${GAMEPAD_IDS[$i]}" >> "$DEVGUARD_PADS"
-    done
+    (
+        flock -w 30 9 || exit 1
+        printf '%s\n' "$@" > "$DEVGUARD_ALLOW" || exit 1
+        : > "$DEVGUARD_PADS" || exit 1
+        : > "$DEVSTATE_USB" || exit 1
+        for i in "${!GAMEPAD_NODES[@]}"; do
+            [ "$(_char_devpath "${GAMEPAD_NODES[$i]}")" = "${GAMEPAD_IDS[$i]}" ] \
+                || { echo "helper: ${GAMEPAD_NODES[$i]} changed device during the boot" >&2; exit 1; }
+            printf '%s %s\n' "${GAMEPAD_NODES[$i]}" "${GAMEPAD_IDS[$i]}" >> "$DEVGUARD_PADS"
+        done
+    ) 9>"$DEVGUARD_LOCK" || return 1
     systemctl stop "$MACHINE_NAME-devguard.service" >/dev/null 2>&1 || true
     systemd-run --unit="$MACHINE_NAME-devguard" --collect --quiet \
-        --description="Waterbox device guard ($MACHINE_NAME)" \
+        --description="Waterbox device watcher ($MACHINE_NAME)" \
         --property=BindsTo="$MACHINE_NAME.service" --property=After="$MACHINE_NAME.service" \
         --property=Restart=always --property=RestartSec=1 --property=StartLimitIntervalSec=0 \
+        --property=TimeoutStopSec=5 \
         "$0" --env "$wb_env" devguard --user "$wb_uid"
 }
-# Drop one passed node from the box's device cgroup for good. The narrowed list is
-# applied first (an empty DeviceAllow= resets, then every remaining entry) and
-# recorded only after that worked, so a failure is retried rather than forgotten.
-# If the cgroup cannot be narrowed, the box is stopped: fail closed.
-devguard_drop() {
-    local node="$1" args=(DeviceAllow=) line
-    grep -vxF -- "$node rw" "$DEVGUARD_ALLOW" > "$DEVGUARD_ALLOW.new" || true
+# Apply the recorded DeviceAllow list plus $1 (may be empty) minus every further
+# argument to the running unit in one call, and record it only once systemd took it,
+# so a failure is retried rather than forgotten. Failing to narrow stops the box
+# (fail closed); failing to widen only reports. Without the recorded list (cleared
+# for a new boot) nothing is applied: "DeviceAllow=" plus a few entries would drop
+# the base allows, and the box is not stopped for it.
+devallow_edit() {   # <entry to add> [entry to remove]...
+    local add="$1" args=(DeviceAllow=) line
+    shift
+    [ -r "$DEVGUARD_ALLOW" ] || return 1
+    while IFS= read -r line; do
+        if [ -n "$line" ] && [ "$line" != "$add" ] && ! printf '%s\n' "$@" | grep -qxF -- "$line"; then
+            printf '%s\n' "$line"
+        fi
+    done < "$DEVGUARD_ALLOW" > "$DEVGUARD_ALLOW.new"
+    if [ -n "$add" ]; then printf '%s\n' "$add" >> "$DEVGUARD_ALLOW.new"; fi
     while IFS= read -r line; do args+=("DeviceAllow=$line"); done < "$DEVGUARD_ALLOW.new"
     if ! systemctl set-property --runtime "$MACHINE_NAME.service" "${args[@]}"; then
-        logger -t waterbox "devguard: could not revoke $node; stopping $MACHINE_NAME" 2>/dev/null || true
         rm -f "$DEVGUARD_ALLOW.new"
-        systemctl stop "$MACHINE_NAME.service" >/dev/null 2>&1 || true
+        if [ "$#" -gt 0 ]; then
+            logger -t waterbox "devices: could not revoke $*; stopping $MACHINE_NAME" 2>/dev/null || true
+            systemctl stop "$MACHINE_NAME.service" >/dev/null 2>&1 || true
+        fi
         return 1
     fi
     mv -f "$DEVGUARD_ALLOW.new" "$DEVGUARD_ALLOW"
+}
+# Drop one passed gamepad node from the box's device cgroup for good.
+devguard_drop() {
+    local node="$1"
+    devallow_edit "" "$node rw" || return 1
     awk -v n="$node" '$1 != n' "$DEVGUARD_PADS" > "$DEVGUARD_PADS.new" || true
     mv -f "$DEVGUARD_PADS.new" "$DEVGUARD_PADS"
     logger -t waterbox "devguard: $node went away; removed it from $MACHINE_NAME's device access" 2>/dev/null || true
@@ -4985,10 +5101,328 @@ devguard_recheck() {
         [ "$(_char_devpath "$node" 2>/dev/null)" = "${entry#* }" ] || devguard_drop "$node" || return 1
     done
 }
+# Bring the box's USB access in line with the saved rules and what is attached now.
+# Stale entries first: ALL are narrowed in one apply before any node is deleted (the
+# box can make a node shim hang; that must not hold back the
+# revocation of the others), then their nodes are neutralised and removed, then their
+# records go. A node that cannot be removed (the box moved, replaced or deleted it,
+# made its /dev read-only, or wedged the shim) is only logged: its number is already
+# narrowed, and every box process, the helper's included (in_box_cgroup), is under
+# the device policy, so a leftover node opens nothing. Then new ones (widen, create,
+# record). A missed udev event cannot leave access behind: every run compares with
+# what is really attached. Returns 1 only when narrowing failed (box stopped). Record line: "<name> <maj:min> <sysfs identity> <inode in the box /dev>".
+usb_reconcile() {   # [sysfs root]
+    local sys="${1:-/sys}" desired=() kept=() stale=() drop=() d line name mm id ino out
+    mapfile -t desired < <(usb_desired_nodes "$WB_CFG/shared_usb" "$sys")
+    [ -f "$DEVSTATE_USB" ] || : > "$DEVSTATE_USB"
+    while IFS= read -r line; do
+        read -r name mm id ino <<< "$line"
+        [ -n "$name" ] || continue
+        if [ "$(realpath -e "$sys/dev/char/$mm" 2>/dev/null)" = "$id" ] \
+           && printf '%s\n' "${desired[@]}" | grep -qxF -- "$name $mm $id"; then
+            kept+=("$name $mm $id")
+            continue
+        fi
+        stale+=("$line"); drop+=("/dev/char/$mm rw")
+    done < "$DEVSTATE_USB"
+    if [ "${#stale[@]}" -gt 0 ]; then
+        devallow_edit "" "${drop[@]}" || return 1
+        for d in "${stale[@]}"; do
+            read -r name mm id ino <<< "$d"
+            # A record without an inode cannot be checked: the shim refuses it.
+            box_devnode delete "$name" "${mm%%:*}" "${mm##*:}" "${ino:--}" \
+                || logger -t waterbox "usb: could not remove /dev/$name in $MACHINE_NAME; access to it is revoked" 2>/dev/null || true
+        done
+        grep -vxF -f <(printf '%s\n' "${stale[@]}") "$DEVSTATE_USB" > "$DEVSTATE_USB.new" || true
+        mv -f "$DEVSTATE_USB.new" "$DEVSTATE_USB"
+    fi
+    for d in "${desired[@]}"; do
+        if printf '%s\n' "${kept[@]}" | grep -qxF -- "$d"; then continue; fi
+        read -r name mm id <<< "$d"
+        devallow_edit "/dev/char/$mm rw" || continue
+        if out=$(box_devnode create "$name" "${mm%%:*}" "${mm##*:}") && [[ "$out" =~ ^ino=[0-9]+$ ]]; then
+            printf '%s %s\n' "$d" "${out#ino=}" >> "$DEVSTATE_USB"
+        else
+            logger -t waterbox "usb: could not create /dev/$name in $MACHINE_NAME" 2>/dev/null || true
+            devallow_edit "" "/dev/char/$mm rw" || return 1
+        fi
+    done
+    return 0
+}
+
+# Create or delete one device node in the running box's /dev. Host code only: the
+# shim joins the box's mount namespace, chroots to its root through a file handle,
+# and walks /dev one component at a time with O_NOFOLLOW, so nothing the box planted
+# can redirect it and no program from the box runs. The node belongs to the box's
+# uid 1000; the device cgroup still decides which numbers can be opened. A node that
+# goes away is first neutralised (owner 0:0, mode 0, as devtmpfs does): the box can
+# keep a hard link to it, and its number may later belong to a keyboard.
+# The box can make any filesystem call block (a FUSE mount under /dev), even in a
+# syscall no signal ends, so the deadline cannot promise the shim exits. What holds
+# instead: the shim never inherits the devices lock (fd 9 closed), so allowlist
+# changes never wait on it; and it holds the per-box shim lock for its whole life
+# (an orphan keeps it), taken without waiting, so after a stuck shim every node
+# change fails at once (a create is narrowed back; a delete, already narrowed,
+# stops the box). A delete removes only the recorded inode: a node the box moved,
+# replaced or removed is a failure too.
+# Its stdout and stderr go to files, copied out after it returns: an orphan keeps
+# the fds it inherited, and a pipe (a caller's $(…)) would then never see EOF.
+box_devnode() {   # create <devname> <major> <minor> | delete <devname> <major> <minor> <inode>
+    local leader uid gid out rc=0
+    running && approved_box \
+        || { echo "helper: refusing to change devices of an unapproved legacy box" >&2; return 3; }
+    leader=$(machinectl show "$MACHINE_NAME" -p Leader --value 2>/dev/null)
+    [ -n "$leader" ] && [ "$leader" != 0 ] || return 3
+    uid=$(_box_mapped_id uid) && gid=$(_box_mapped_id gid) || return 3
+    devguard_paths
+    out=$(mktemp -p "$DEVGUARD_DIR" devnode-out.XXXXXX) || return 3
+    flock -n "$DEVNODE_LOCK" timeout --signal=TERM --kill-after=2s 5s \
+        python3 -I - "$leader" "$1" "$2" "$3" "$4" "$uid" "$gid" "${5:--}" \
+        9>&- > "$out" 2> "$out.err" <<'DEVNODEPY' || rc=$?
+import ctypes
+import os
+import re
+import signal
+import stat
+import sys
+
+# A create prints "ino=<n>" of the node it made; a delete names that inode and
+# removes only that inode (the box may have moved or replaced the node).
+if len(sys.argv) != 9:
+    raise SystemExit("devnode: bad arguments")
+leader, action, name, major, minor, uid, gid, ino = sys.argv[1:]
+NAME = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\Z")
+if (action not in ("create", "delete") or not leader.isdigit() or int(leader) <= 0
+        or not NAME.match(name) or any(p in (".", "..") for p in name.split("/"))
+        or not all(v.isdigit() for v in (major, minor, uid, gid))
+        or not (ino.isdigit() if action == "delete" else ino == "-")):
+    raise SystemExit("devnode: bad arguments")
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+CLONE_NEWNS = 0x00020000
+DIR = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def work():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.setns.argtypes = (ctypes.c_int, ctypes.c_int)
+    libc.setns.restype = ctypes.c_int
+    mnt = os.open(f"/proc/{leader}/ns/mnt", os.O_RDONLY | os.O_CLOEXEC)
+    root = os.open(f"/proc/{leader}/root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    a, b = os.fstat(mnt), os.stat("/proc/self/ns/mnt")
+    if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+        raise SystemExit("devnode: leader is not in a separate mount namespace")
+    # The host's /dev: the box can bind a host device directory (/dev/dri) over its
+    # own /dev, so every walked component is also checked against this.
+    hostdev = os.stat("/dev").st_dev
+    # Host procfs, for changing a node through an O_PATH handle (/proc/self/fd/N
+    # acts on the opened inode itself, never on a name the box can swap).
+    procfd = os.open("/proc/self/fd", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    if libc.setns(mnt, CLONE_NEWNS) != 0:
+        raise SystemExit(f"devnode: setns: {os.strerror(ctypes.get_errno())}")
+    # From here on every path resolves inside the box, absolute symlinks included.
+    # No imports after this point: sys.path would resolve inside the box.
+    os.fchdir(root)
+    os.chroot(".")
+    os.chdir("/")
+    os.umask(0o022)
+    *parents, leaf = name.split("/")
+    rdev = os.makedev(int(major), int(minor))
+    try:
+        fd = os.open("dev", DIR)
+        dev = os.fstat(fd).st_dev
+        if dev == hostdev:
+            raise SystemExit("devnode: the box's /dev is the host /dev")
+        for part in parents:
+            if action == "create":
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            nxt = os.open(part, DIR, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+            if os.fstat(fd).st_dev != dev:
+                raise SystemExit(f"devnode: /dev/{name} crosses a mount")
+        try:
+            lf = os.open(leaf, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        except FileNotFoundError:
+            lf = None
+        if action == "delete":
+            # The recorded node must still be there, unchanged. Box root can link it
+            # elsewhere and remove or replace the name; the inode would then live on.
+            st = os.fstat(lf) if lf is not None else None
+            if (st is None or not stat.S_ISCHR(st.st_mode) or st.st_rdev != rdev
+                    or st.st_ino != int(ino) or st.st_dev != dev):
+                raise SystemExit(f"devnode: /dev/{name} was moved or replaced")
+        if lf is not None:
+            st = os.fstat(lf)
+            if stat.S_ISDIR(st.st_mode):
+                raise SystemExit(f"devnode: /dev/{name} is a directory")
+            if st.st_dev != dev:
+                raise SystemExit(f"devnode: /dev/{name} crosses a mount")
+            if stat.S_ISCHR(st.st_mode):
+                # Owner first: once it is 0:0 (unmapped in the box) box root can no
+                # longer chmod a hard link to it. The deadline's SIGTERM waits until
+                # both are done, so the inode is never left 0:0 with the box's mode.
+                signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
+                os.chown(str(lf), 0, 0, dir_fd=procfd)
+                os.chmod(str(lf), 0, dir_fd=procfd)
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGTERM])
+            os.close(lf)
+            if action == "create" or stat.S_ISCHR(st.st_mode):
+                os.unlink(leaf, dir_fd=fd)
+        if action == "create":
+            os.mknod(leaf, stat.S_IFCHR | 0o600, rdev, dir_fd=fd)
+            # Hand over exactly the inode just made: the box could swap the name for
+            # a hard link to an old, neutralised node of another number.
+            lf = os.open(leaf, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            st = os.fstat(lf)
+            if not stat.S_ISCHR(st.st_mode) or st.st_rdev != rdev or st.st_dev != dev:
+                raise SystemExit(f"devnode: /dev/{name} was replaced")
+            os.chown(str(lf), int(uid), int(gid), dir_fd=procfd)
+            os.write(1, f"ino={st.st_ino}\n".encode())
+    except FileNotFoundError:
+        if action == "create":
+            raise SystemExit(f"devnode: /dev/{name}: path vanished")
+        raise SystemExit(f"devnode: /dev/{name} was moved or replaced")
+    except OSError as e:
+        raise SystemExit(f"devnode: /dev/{name}: {e.strerror}")
+
+
+# Nothing may escape uncaught after the chroot: the default excepthook imports
+# traceback from inside the box. Report and leave without interpreter shutdown.
+code = 1
+try:
+    work()
+    code = 0
+except BaseException as e:
+    msg = b"devnode: unexpected error\n"
+    if isinstance(e, SystemExit):
+        code = e.code if isinstance(e.code, int) else 1
+        msg = (e.code + "\n").encode(errors="replace") if isinstance(e.code, str) else b""
+    try:
+        os.write(2, msg)
+    except BaseException:
+        pass
+finally:
+    os._exit(code)
+DEVNODEPY
+    cat "$out.err" >&2 || true
+    cat "$out" || true
+    rm -f "$out" "$out.err"
+    return "$rc"
+}
+# "PID COMM" (PID as the box sees it) of each process in the box unit's cgroup that
+# holds one of the given character devices open (dev <maj:min>...), or whose cwd,
+# root or an open file is the directory or below it (path <dir>, as the box sees
+# paths). Read from the host's cgroupfs and /proc; nothing from the box runs.
+# Entering the box (nsenter --all) is not a substitute: it does not join the box's
+# cgroup (its device policy) nor nspawn's seccomp filter, so a /bin/sh replaced by
+# box root could open device numbers the box itself cannot. The box can only make
+# its own answer wrong or slow; slow is cut off and reported as a failure.
+box_proc_users() {   # dev <maj:min>... | path <dir>
+    local cg
+    cg=$(systemctl show "$MACHINE_NAME.service" -p ControlGroup --value 2>/dev/null)
+    case "$cg" in /?*) ;; *) return 1 ;; esac
+    timeout --signal=TERM --kill-after=2s 10s python3 -I - "/sys/fs/cgroup$cg" /proc "$@" <<'USERSPY'
+import os
+import stat
+import sys
+
+cgroup, proc, mode, *want = sys.argv[1:]
+if mode == "dev" and want and all(w.count(":") == 1 and w.replace(":", "").isdigit() for w in want):
+    devs = {os.makedev(*map(int, w.split(":"))) for w in want}
+elif mode == "path" and len(want) == 1 and want[0].startswith("/"):
+    top = want[0].rstrip("/") or "/"
+else:
+    raise SystemExit("users: bad arguments")
+if not os.path.isdir(cgroup):
+    raise SystemExit("users: the box's cgroup is gone")
+
+
+def under(path):
+    return path == top or path.startswith(top + "/")
+
+
+def uses(base):
+    if mode == "path":
+        for link in ("cwd", "root"):
+            try:
+                if under(os.readlink(f"{base}/{link}")):
+                    return True
+            except OSError:
+                pass
+    try:
+        fds = os.listdir(f"{base}/fd")
+    except OSError:
+        return False
+    for n in fds:
+        try:
+            if mode == "path":
+                if under(os.readlink(f"{base}/fd/{n}")):
+                    return True
+            else:
+                st = os.stat(f"{base}/fd/{n}")
+                if stat.S_ISCHR(st.st_mode) and st.st_rdev in devs:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+pids = set()
+for d, _, files in os.walk(cgroup):
+    if "cgroup.procs" in files:
+        try:
+            with open(f"{d}/cgroup.procs") as f:
+                pids.update(int(v) for v in f.read().split() if v.isdigit())
+        except OSError:
+            pass
+for pid in sorted(pids):
+    base = f"{proc}/{pid}"
+    if not uses(base):
+        continue
+    inner, comm = str(pid), "?"
+    try:
+        with open(f"{base}/status", errors="replace") as f:
+            for line in f:
+                if line.startswith("NSpid:"):
+                    inner = line.split()[-1]
+        with open(f"{base}/comm", errors="replace") as f:
+            comm = "".join(c if c.isprintable() and c != " " else "?" for c in f.read().rstrip("\n"))
+    except OSError:
+        pass
+    print(inner, comm or "?")
+USERSPY
+}
+# The one place device access changes after boot: gamepads re-checked (drop only),
+# then USB shares reconciled. The lock serialises the watcher, 'usb-sync' and the
+# boot writing the state. Waiting for it is bounded: a lock that is not released
+# fails this reconcile (the watcher restarts and retries; the box keeps running).
+devices_reconcile() {
+    devguard_paths
+    [ -f "$DEVGUARD_ALLOW" ] || return 0
+    (
+        flock -w 30 9 || exit 1
+        [ -f "$DEVGUARD_ALLOW" ] || exit 0
+        if [ -f "$DEVGUARD_PADS" ]; then devguard_recheck || exit 1; fi
+        usb_reconcile || exit 1
+    ) 9>"$DEVGUARD_LOCK"
+}
+# Stop the watcher and drop the state. Every boot calls this before the box starts,
+# because a box that died without power_off (a crash, a poweroff from inside) leaves
+# it behind and it must never be applied to the new unit. The lock file stays: a
+# holder may still have it open, and a new file would let a second holder in.
 devguard_clear() {
     devguard_paths
     systemctl stop "$MACHINE_NAME-devguard.service" >/dev/null 2>&1 || true
-    rm -f "$DEVGUARD_ALLOW" "$DEVGUARD_PADS"
+    [ -d "$DEVGUARD_DIR" ] || return 0
+    (
+        flock -w 30 9 || exit 1
+        rm -f "$DEVGUARD_ALLOW" "$DEVGUARD_PADS" "$DEVSTATE_USB"
+    ) 9>"$DEVGUARD_LOCK"
 }
 
 # --- Audio (--audio) -----------------------------------------------------------
@@ -5117,7 +5551,7 @@ write_boot_env() {   # $1 = audio, $2 = gamepad
 }
 
 power_off() {
-    usb_revoke || true
+    device_revoke || true
     running && machinectl poweroff "$MACHINE_NAME" >/dev/null 2>&1 || true
     local t=120; while [ "$t" -gt 0 ] && running; do sleep 0.25; t=$((t - 1)); done
     if running; then
@@ -5192,7 +5626,7 @@ mount_collected_shares() {
             # Machine-readable, single-line identity for the ordinary-user caller.
             # It may roll back this exact entry only when it was newly persisted
             # while the box was stopped, then retry the remaining boot safely.
-            encoded=$(python3 -c \
+            encoded=$(python3 -I -c \
                 'import base64,os,sys; print(base64.b64encode(os.fsencode(sys.argv[1])).decode())' \
                 "$rp")
             printf 'WATERBOX_FAILED_SHARE_B64=%s\n' "$encoded" >&2
@@ -5332,7 +5766,7 @@ clear_gui_env() {
     rm -f "$target"
 }
 boot_full() {
-    local gui="$1" nogpu="$2" unsafe="$3" usb="$4" audio="${5:-0}" gamepad="${6:-0}"
+    local gui="$1" nogpu="$2" unsafe="$3" audio="${4:-0}" gamepad="${5:-0}"
     if running; then
         if [ "$unsafe" = 1 ]; then
             unsafe_unit \
@@ -5390,31 +5824,9 @@ boot_full() {
     if [ "$nogpu" != 1 ] && [ -d /dev/dri ]; then
         gpu+=(--bind=/dev/dri); props+=(--property=DeviceAllow="char-drm rw")
     fi
-    # USB is shared, not moved: the binds are the same device nodes the host keeps
-    # using. Raw usbfs is one live directory bind (hotplugged devices appear, and
-    # char-usb_device covers the whole major); serial nodes are per-device, so
-    # only the ones present now ride along.
-    local usb_dev=() n tty_usb=0 tty_acm=0
-    if [ "$usb" = 1 ]; then
-        if [ -d /dev/bus/usb ]; then
-            usb_dev+=(--bind=/dev/bus/usb)
-            props+=(--property=DeviceAllow="char-usb_device rw")
-        fi
-        for n in /dev/ttyUSB* /dev/ttyACM*; do
-            [ -c "$n" ] || continue
-            usb_dev+=(--bind="$n")
-            case "$n" in /dev/ttyUSB*) tty_usb=1 ;; *) tty_acm=1 ;; esac
-        done
-        if [ "$tty_usb" = 1 ]; then props+=(--property=DeviceAllow="char-ttyUSB rw"); fi
-        if [ "$tty_acm" = 1 ]; then props+=(--property=DeviceAllow="char-ttyACM rw"); fi
-        if [ "${#usb_dev[@]}" -eq 0 ]; then
-            echo "helper: --usb: no USB device nodes found on the host; booting without USB" >&2
-            usb=0
-        fi
-    fi
     # Gamepads: each node is bound and allowed by its exact path, never the whole
     # input or hidraw major, so even container root cannot mknod a keyboard node.
-    local pad_dev=() allow_list=() p
+    local pad_dev=() allow_list=() p n
     for n in "${GAMEPAD_NODES[@]}"; do
         pad_dev+=(--bind="$n")
         props+=(--property=DeviceAllow="$n rw")
@@ -5423,6 +5835,9 @@ boot_full() {
         case "$p" in --property=DeviceAllow=*) allow_list+=("${p#--property=DeviceAllow=}") ;; esac
     done
     _nspawn_supports_raf && raf=(--restrict-address-families="AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET")
+    # Device state of an earlier boot that ended without power_off.
+    devguard_clear \
+        || { echo "helper: could not clear the previous boot's device state" >&2; return 3; }
     # KillMode=mixed: on stop, SIGTERM reaches nspawn (clean container poweroff),
     # not the container PID 1 (where SIGTERM means reexec, hanging the host).
     systemd-run --unit="$MACHINE_NAME" --collect --service-type=notify \
@@ -5439,7 +5854,6 @@ boot_full() {
             --resolv-conf=off --capability=CAP_NET_ADMIN,CAP_NET_RAW --bind=/dev/net/tun \
             "${raf[@]}" \
             "${gpu[@]}" \
-            "${usb_dev[@]}" \
             "${pad_dev[@]}"
     running || { echo "helper: boot failed"; exit 3; }
     if ! mount_collected_shares; then
@@ -5469,19 +5883,13 @@ boot_full() {
         power_off || true
         return 3
     fi
-    if [ "$usb" = 1 ] && ! usb_grant; then
-        echo "helper: could not grant the box access to USB device nodes; stopping the box" >&2
+    # The watcher must run before the box can use a node: a pad unplugged now would
+    # free its number for the next keyboard or security key. Its first reconcile
+    # (as soon as it listens) also attaches the saved USB devices.
+    if ! devguard_start "${allow_list[@]}" || { [ "$gamepad" = 1 ] && ! gamepad_grant; }; then
+        echo "helper: could not start the device watcher; stopping the box" >&2
         power_off || true
         return 3
-    fi
-    if [ "$gamepad" = 1 ]; then
-        # The guard must run before the box can use a node: a pad unplugged now
-        # would free its number for the next keyboard or security key.
-        if ! devguard_start "${allow_list[@]}" || ! gamepad_grant; then
-            echo "helper: could not set up guarded gamepad access; stopping the box" >&2
-            power_off || true
-            return 3
-        fi
     fi
     BOOT_COLD=1
 }
@@ -5524,7 +5932,7 @@ run_tmux() {
     local leader
     leader=$(machinectl show "$MACHINE_NAME" -p Leader --value 2>/dev/null)
     [ -n "$leader" ] && [ "$leader" != 0 ] || return 3
-    timeout --signal=TERM --kill-after=2s 15s \
+    in_box_cgroup timeout --signal=TERM --kill-after=2s 15s \
         nsenter --target "$leader" --all --setuid 1000 --setgid 1000 \
             env TMUX_TMPDIR=/tmp HOME="/home/$USER_NAME" /usr/bin/tmux "$@"
 }
@@ -5537,7 +5945,7 @@ _mount_present() {
     leader=$(machinectl show "$MACHINE_NAME" -p Leader --value 2>/dev/null) \
         || return 2
     [ -n "$leader" ] && [ "$leader" != 0 ] || return 2
-    python3 - "$leader" "$target" <<'PY'
+    python3 -I - "$leader" "$target" <<'PY'
 import re
 import sys
 
@@ -5597,7 +6005,7 @@ _sched_repair_messages() {
 # visible escapes before they can reach the host terminal. Only display is capped;
 # waterbox-fire still receives the complete stored command.
 _sched_dump_records() {
-    python3 - "$JAIL_ROOT" <<'PY'
+    python3 -I - "$JAIL_ROOT" <<'PY'
 import os
 import re
 import stat
@@ -5956,27 +6364,26 @@ case "$verb" in
         ;;
     net-down) net_down ;;
     boot)
-        gui=0; nogpu=0; unsafe=0; usb=0; audio=0; gamepad=0
+        gui=0; nogpu=0; unsafe=0; audio=0; gamepad=0
         for a in "$@"; do
             case "$a" in
                 --gui) gui=1 ;;
                 --no-gpu) nogpu=1 ;;
-                --usb) usb=1 ;;
                 --audio) audio=1 ;;
                 --gamepad) gamepad=1 ;;
                 --unsafe-host-root) unsafe=1 ;;
                 *) echo "helper: unknown boot option '$a'" >&2; exit 2 ;;
             esac
         done
-        boot_full "$gui" "$nogpu" "$unsafe" "$usb" "$audio" "$gamepad"
+        boot_full "$gui" "$nogpu" "$unsafe" "$audio" "$gamepad"
         if [ "$BOOT_COLD" = 1 ]; then resume_after_boot; fi
         ;;
     autostart)
         # Run by the opt-in host unit at host boot. Always the secure mode and never
-        # GUI/USB/audio/gamepads: an unattended boot must not enter --unsafe-host-root,
+        # GUI/audio/gamepads (saved USB shares still attach): an unattended boot must not enter --unsafe-host-root,
         # and nobody is at a desktop yet. A box that only boots unsafely fails here.
         unattended_lock
-        boot_full 0 0 0 0 0 0
+        boot_full 0 0 0 0 0
         if [ "$BOOT_COLD" = 1 ]; then resume_after_boot; fi
         ;;
     autostart-enable)
@@ -6253,76 +6660,64 @@ case "$verb" in
             || { echo "helper: share is not present in the validated share list" >&2; exit 2; }
         mount_one_share "$requested"
         ;;
+    usb-sync)
+        # Called by 'waterbox share usb add/detach' right after saving the list.
+        running || exit 0
+        approved_box \
+            || { echo "helper: refusing to change devices of an unapproved legacy box" >&2; exit 3; }
+        devguard_paths
+        [ -f "$DEVGUARD_ALLOW" ] \
+            || { echo "helper: this box started before USB shares existed; restart it once" >&2; exit 1; }
+        devices_reconcile || exit 1
+        ;;
+    usb-users)
+        # "PID COMM" of box processes holding a node of a device matching <rule>
+        # open, to warn before a detach. Checked from the host (box_proc_users);
+        # a failure means "unknown", and the CLI says so.
+        rule="$1"
+        _usb_valid_rule "$rule" || { echo "helper: bad USB share entry" >&2; exit 2; }
+        running || exit 0
+        approved_box \
+            || { echo "helper: refusing to inspect an unapproved legacy host-root box" >&2; exit 3; }
+        nodes=()
+        while IFS= read -r d; do
+            _usb_rule_matches "$rule" "$d" || continue
+            while IFS=' ' read -r _ mm _; do nodes+=("$mm"); done < <(usb_device_nodes "$d")
+        done < <(_usb_devices)
+        [ "${#nodes[@]}" -gt 0 ] || exit 0
+        box_proc_users dev "${nodes[@]}"
+        ;;
     share-users)
         # List processes INSIDE the box still using the share at ~/workspace/<name>
-        # (cwd, root, or an open file under it) as "PID COMM" lines. Enters ALL the
-        # container's namespaces (--all) and reads its own /proc — no in-box tools
-        # needed. --all matters here: this runs as root, and with only --mount the
-        # box's /bin/sh (which container root owns) would execute in the HOST's
-        # pid/net namespaces — a straight escape. Inside the box it's just root in
-        # the box, which is what it already is.
+        # (cwd, root, or an open file under it) as "PID COMM" lines, checked from the
+        # host (box_proc_users): no box program runs as root.
         # Used to warn before a detach, whose lazy-unmount would strand those processes
-        # on a stale, disconnected copy of the mount. Never fatal (best-effort).
+        # on a stale, disconnected copy of the mount. A failure means "unknown", and
+        # the CLI says so; it never blocks the detach.
         name="$1"
         case "$name" in ''|.|..|*/*) echo "helper: bad name"; exit 2 ;; esac
         running || exit 0
         approved_box \
-            || { echo "helper: refusing to enter an unapproved legacy host-root box" >&2; exit 3; }
-        leader=$(machinectl show "$MACHINE_NAME" -p Leader --value 2>/dev/null)
-        [ -n "$leader" ] && [ "$leader" != 0 ] || exit 0
-        target="$CONTAINER_WORKSPACE/$name"
-        timeout --signal=TERM --kill-after=2s 10s \
-        nsenter --target "$leader" --all -- /bin/sh -c '
-            cd / 2>/dev/null || true
-            t=$1
-            for p in /proc/[0-9]*; do
-                hit=""
-                for l in "$p/cwd" "$p/root"; do
-                    d=$(readlink "$l" 2>/dev/null) || continue
-                    case "$d" in "$t"|"$t"/*) hit=1; break ;; esac
-                done
-                if [ -z "$hit" ] && [ -d "$p/fd" ]; then
-                    for f in "$p"/fd/*; do
-                        d=$(readlink "$f" 2>/dev/null) || continue
-                        case "$d" in "$t"|"$t"/*) hit=1; break ;; esac
-                    done
-                fi
-                [ -n "$hit" ] || continue
-                printf "%s %s\n" "${p#/proc/}" "$(cat "$p/comm" 2>/dev/null || echo ?)"
-            done
-        ' sh "$target" 2>/dev/null || true
+            || { echo "helper: refusing to inspect an unapproved legacy host-root box" >&2; exit 3; }
+        box_proc_users path "$CONTAINER_WORKSPACE/$name"
         ;;
     devguard)
         # Runs as the box's companion unit (devguard_start), never through sudo.
-        # Unplugging a pad frees its minor number, and the kernel hands it to the
-        # next input or hidraw device — possibly a keyboard or a security key. The
-        # box's bind and DeviceAllow name that number, so drop the node from the
-        # box's device cgroup as soon as it goes away, before anything new gets it.
+        # Every device add or remove reconciles the box's device access: unplugged
+        # pads and USB devices are dropped before their numbers can be reused, and
+        # saved USB devices are attached as they appear.
         [ -z "${SUDO_UID:-}" ] || { echo "helper: devguard runs only as the box's guard unit" >&2; exit 2; }
         devguard_paths
-        [ -f "$DEVGUARD_ALLOW" ] && [ -f "$DEVGUARD_PADS" ] || exit 0
-        action=""
-        udevadm monitor --udev --property --subsystem-match=input --subsystem-match=hidraw \
-        | while IFS= read -r line; do
+        [ -f "$DEVGUARD_ALLOW" ] || exit 0
+        # The loop runs in this (the unit's main) process, so a failed reconcile ends
+        # the guard at once and Restart=always brings it back to reconcile again.
+        while IFS= read -r line; do
             case "$line" in
-                "UDEV - "*)
-                    # udevadm prints this once it listens. Only now re-check every
-                    # node (gone, or a different device behind the same name), so a
-                    # removal before the monitor started — or while a crashed guard
-                    # was restarting — is never missed.
-                    devguard_recheck || exit 1 ;;
-                ACTION=*) action="${line#ACTION=}" ;;
-                DEVNAME=*)
-                    node="${line#DEVNAME=}"
-                    if [ "$action" = remove ] \
-                       && awk -v n="$node" '$1 == n { f = 1 } END { exit !f }' "$DEVGUARD_PADS"; then
-                        devguard_drop "$node" || exit 1
-                    elif [ "$action" = add ]; then
-                        # Covers a missed remove: any new device re-checks them all.
-                        devguard_recheck || exit 1
-                    fi ;;
+                # "UDEV - …" is printed once udevadm listens (and after every guard
+                # restart), so nothing that changed while it was down is missed.
+                "UDEV - "*|ACTION=add|ACTION=remove) devices_reconcile || exit 1 ;;
             esac
-        done
+        done < <(udevadm monitor --udev --property)
         exit 1      # the monitor ended: Restart=always brings the guard back
         ;;
     *) echo "helper: unknown verb '$verb'"; exit 2 ;;
@@ -6536,6 +6931,209 @@ list_shares() {
         done < "$SHARE_LIST"
     fi
 }
+
+# --- USB device shares (CLI) ----------------------------------------------------
+# 'waterbox share usb': saved per environment in $USB_SHARE_LIST, attached live by
+# the root helper's device watcher. WB_SYSFS (default /sys) is the sysfs root.
+_usb_sanitize() {   # <text> → the rule charset, at most 64
+    local s="${1//[^A-Za-z0-9._:-]/_}"
+    printf '%s' "${s:0:64}"
+}
+# A serial that does not single out this device: empty, all zeros (optionally
+# ending in 1, like the common 0001), or shared with another attached device of
+# the same model.
+_usb_serial_generic() {   # <device dir> [sysfs root]
+    local dev="$1" sys="${2:-${WB_SYSFS:-/sys}}" s vp o
+    s=$(cat "$dev/serial" 2>/dev/null || true)
+    if [[ -z "$s" || "$s" =~ ^0+1?$ ]]; then return 0; fi
+    vp="$(cat "$dev/idVendor"):$(cat "$dev/idProduct")"
+    while IFS= read -r o; do
+        [ "$(realpath "$o")" != "$(realpath "$dev")" ] || continue
+        if [ "$(cat "$o/idVendor" 2>/dev/null):$(cat "$o/idProduct" 2>/dev/null)" = "$vp" ] \
+           && [ "$(cat "$o/serial" 2>/dev/null)" = "$s" ]; then
+            return 0
+        fi
+    done < <(_usb_devices "$sys")
+    return 1
+}
+_usb_rule_for() {   # <device dir> <pin 0|1>
+    local dev="$1" pin="$2" s serial port='*' name
+    s=$(cat "$dev/serial" 2>/dev/null || true)
+    if [[ "$s" =~ ^[A-Za-z0-9._:-]{0,64}$ ]]; then serial="$s"; else serial='*'; pin=1; fi
+    if [ "$pin" = 1 ]; then port="${dev##*/}"; fi
+    name=$(_usb_sanitize "$(cat "$dev/product" 2>/dev/null || echo device)")
+    printf '%s:%s serial=%s port=%s name=%s\n' \
+        "$(cat "$dev/idVendor")" "$(cat "$dev/idProduct")" "$serial" "$port" "$name"
+}
+_usb_rule_id() { printf '%s:%s:%s\n' "${1%% *}" "$(_usb_rule_field "$1" serial)" "$(_usb_rule_field "$1" port)"; }
+# Interfaces whose host driver the box could detach and use directly.
+_usb_risky() {   # <device dir>
+    local i c s
+    for i in "$1"/*:*; do
+        [ -f "$i/bInterfaceClass" ] || continue
+        c=$(cat "$i/bInterfaceClass"); s=$(cat "$i/bInterfaceSubClass" 2>/dev/null || true)
+        case "$c" in
+            03) echo "HID (keyboard, mouse or security key)" ;;
+            08) echo "mass storage" ;;
+            0b) echo "smart card" ;;
+            fe) if [ "$s" = 01 ]; then echo "firmware update (DFU)"; fi ;;
+        esac
+    done | LC_ALL=C sort -u
+}
+_usb_find_rule() {   # <vid:pid:serial:port> → the saved line
+    local line
+    [ -s "$USB_SHARE_LIST" ] || return 1
+    while IFS= read -r line; do
+        if _usb_valid_rule "$line" && [ "$(_usb_rule_id "$line")" = "$1" ]; then
+            printf '%s\n' "$line"; return 0
+        fi
+    done < "$USB_SHARE_LIST"
+    return 1
+}
+_usb_connected() {   # <rule>
+    local d
+    while IFS= read -r d; do
+        if _usb_rule_matches "$1" "$d"; then return 0; fi
+    done < <(_usb_devices "${WB_SYSFS:-/sys}")
+    return 1
+}
+_usb_row() {   # <rule> → one display line
+    local state=connected
+    _usb_connected "$1" || state="not connected"
+    printf '%s  %s  (%s)' "$(_usb_rule_id "$1")" "$(_usb_rule_field "$1" name)" "$state"
+}
+list_usb() {
+    local line
+    log_info "USB devices shared with waterbox:"
+    if [ ! -s "$USB_SHARE_LIST" ]; then echo "  (none)"; return 0; fi
+    while IFS= read -r line; do
+        if _usb_valid_rule "$line"; then echo "  -> $(_usb_row "$line")"; fi
+    done < "$USB_SHARE_LIST"
+}
+_usb_pick() {   # sets USB_PICKED to the chosen device dir
+    local devs=() rows=() d
+    while IFS= read -r d; do
+        devs+=("$d")
+        rows+=("$(printf '%-8s %s:%s  serial %-16s %s' "${d##*/}" \
+            "$(cat "$d/idVendor")" "$(cat "$d/idProduct")" \
+            "$(_usb_sanitize "$(cat "$d/serial" 2>/dev/null || echo -)")" \
+            "$(_usb_sanitize "$(cat "$d/product" 2>/dev/null || echo device)")")")
+    done < <(_usb_devices "${WB_SYSFS:-/sys}")
+    [ "${#devs[@]}" -gt 0 ] || { log_warn "No USB devices are attached."; return 1; }
+    MENU_CANCEL=1
+    choose_menu "Device to share:" "${rows[@]}"
+    [ "$MENU_CANCELLED" != 1 ] || return 1
+    USB_PICKED="${devs[$MENU_CHOICE]}"
+}
+_print_usb_in_use() {   # <rule>; returns 0 iff it warned
+    local users pid cmd rc=0
+    users="$(set -o pipefail; run_priv usb-users "$1" 2>/dev/null | head -c 65536)" || rc=1
+    if [ -z "$users" ]; then
+        [ "$rc" = 0 ] || printf '\e[33m[WARN]\e[0m Could not check whether the device is in use inside the box.\n' > /dev/tty
+        return 1
+    fi
+    printf '\e[33m[WARN]\e[0m Still open inside the box:\n' > /dev/tty
+    printf '%s\n' "$users" | while IFS=' ' read -r pid cmd; do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        case "$cmd" in ''|*[!A-Za-z0-9._:+-]*) cmd="process" ;; esac
+        printf '         • %s (pid %s)\n' "$cmd" "$pid" > /dev/tty
+    done
+    return 0
+}
+_usb_confirm() {   # <question> <default y|n> → 0 for yes
+    local ans=""
+    printf '%s ' "$1" > /dev/tty
+    IFS= read -r ans < /dev/tty || ans=""
+    [ -n "$ans" ] || ans="$2"
+    [[ "$ans" == [Yy]* ]]
+}
+manage_usb() {   # add [vid:pid[:serial]] | detach <vid:pid:serial:port>
+    local action="$1" arg="${2:-}" sys="${WB_SYSFS:-/sys}" dev="" rule="" id pin=0 risky d
+    case "$action" in
+        add)
+            if [ -z "$arg" ]; then
+                _usb_pick || { log_info "Cancelled."; return 0; }
+                dev="$USB_PICKED"
+            else
+                [[ "$arg" =~ ^([0-9a-f]{4}):([0-9a-f]{4})(:(.*))?$ ]] \
+                    || log_error "Expected vid:pid or vid:pid:serial in lowercase hex, e.g. 10c4:ea60."
+                local want="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}" want_serial="${BASH_REMATCH[4]}"
+                local has_serial="${BASH_REMATCH[3]:+1}" found=()
+                while IFS= read -r d; do
+                    [ "$(cat "$d/idVendor"):$(cat "$d/idProduct")" = "$want" ] || continue
+                    if [ -n "$has_serial" ] && [ "$(cat "$d/serial" 2>/dev/null)" != "$want_serial" ]; then continue; fi
+                    found+=("$d")
+                done < <(_usb_devices "$sys")
+                if [ "${#found[@]}" -eq 1 ]; then
+                    dev="${found[0]}"
+                elif [ "${#found[@]}" -gt 1 ]; then
+                    log_error "Several attached devices match $arg; run 'waterbox share usb add' and pick one."
+                elif [ -n "$has_serial" ]; then
+                    rule="$want serial=$want_serial port=* name=device"
+                else
+                    log_error "No attached device is $arg. Connect it, or give vid:pid:serial."
+                fi
+            fi
+            if [ -n "$dev" ]; then
+                if _usb_serial_generic "$dev" "$sys" \
+                   && _usb_confirm "Its serial is not unique to this device. Also pin it to USB port ${dev##*/}? [Y/n]" y; then
+                    pin=1
+                fi
+                risky=$(_usb_risky "$dev")
+                if [ -n "$risky" ]; then
+                    log_warn "This device has: $(paste -sd, <<< "$risky" | sed 's/,/, /g'). The box can detach the host's driver and use it directly, or reflash the device."
+                    _usb_confirm "Share it anyway? [y/N]" n || { log_info "Not shared."; return 0; }
+                fi
+                rule=$(_usb_rule_for "$dev" "$pin")
+            fi
+            _usb_valid_rule "$rule" || log_error "Could not build a valid share entry for this device."
+            id=$(_usb_rule_id "$rule")
+            if _usb_find_rule "$id" >/dev/null; then log_info "$id is already shared."; return 0; fi
+            printf '%s\n' "$rule" >> "$USB_SHARE_LIST" || log_error "Could not save the USB share."
+            if is_running; then
+                ensure_helper
+                run_priv usb-sync || log_warn "Saved, but it could not be attached now; 'waterbox restart' attaches it."
+            fi
+            log_success "Shared USB device $id ($(_usb_rule_field "$rule" name))."
+            ;;
+        del|detach)
+            rule=$(_usb_find_rule "$arg") || log_error "No shared USB device '$arg'. See 'waterbox share usb list'."
+            if is_running; then
+                ensure_helper
+                if _print_usb_in_use "$rule"; then
+                    _usb_confirm "Detach anyway? [y/N]" n || { log_info "Kept $arg shared."; return 0; }
+                fi
+            fi
+            _remove_share_record "$USB_SHARE_LIST" "$rule" \
+                || log_error "Could not update the USB share list; $arg remains shared."
+            if is_running && ! run_priv usb-sync; then
+                printf '%s\n' "$rule" >> "$USB_SHARE_LIST" \
+                    || log_error "Could not detach $arg, and its saved entry could not be restored. Stop the box."
+                log_error "Could not detach $arg; it remains shared."
+            fi
+            log_success "Detached USB device $arg."
+            ;;
+        *) log_error "Usage: waterbox share usb [add [vid:pid[:serial]] | detach <vid:pid:serial:port> | list]" ;;
+    esac
+}
+usb_load() {
+    local line
+    [ -s "$USB_SHARE_LIST" ] || return 0
+    while IFS= read -r line; do
+        _usb_valid_rule "$line" || continue
+        M_IDS+=("$(_usb_rule_id "$line")"); M_ROWS+=("$(_usb_row "$line")")
+    done < "$USB_SHARE_LIST"
+}
+usb_add() { manage_usb add; }
+usb_del() { manage_usb detach "$1"; }
+usb_manager() { task_manager "Shared USB devices (share usb)" usb_load usb_add usb_del detach 0; }
+share_chooser() {
+    MENU_CANCEL=1
+    choose_menu "Share:" "Folders" "USB devices"
+    [ "$MENU_CANCELLED" != 1 ] || return 0
+    if [ "$MENU_CHOICE" -eq 0 ]; then share_manager; else usb_manager; fi
+}
+# --- end usb cli
 
 # --- Scheduled tasks: wake-claude (quota primer) + schedule-command -----------
 # Both are systemd timers *inside the container's own systemd*, run as the water
@@ -7951,11 +8549,14 @@ share_del() { manage_share del "$1"; }
 # file open) is stranded on a stale, disconnected copy — it can't cd out and new
 # writes stay in the box instead of reaching the host. Returns 0 iff it warned.
 _print_share_in_use() {
-    local folder="$1" users pid cmd
+    local folder="$1" users pid cmd rc=0
     is_running || return 1
     _helper_current || return 1
-    users="$(run_priv share-users "$folder" 2>/dev/null | head -c 65536)" || return 1
-    [ -n "$users" ] || return 1
+    users="$(set -o pipefail; run_priv share-users "$folder" 2>/dev/null | head -c 65536)" || rc=1
+    if [ -z "$users" ]; then
+        [ "$rc" = 0 ] || printf '\e[33m[WARN]\e[0m Could not check whether the folder is in use inside the box.\n' > /dev/tty
+        return 1
+    fi
     printf '\e[33m[WARN]\e[0m Still in use inside the box (~/workspace/%s):\n' "$folder" > /dev/tty
     printf '%s\n' "$users" | while IFS=' ' read -r pid cmd; do
         case "$pid" in ''|*[!0-9]*) continue ;; esac
@@ -7998,7 +8599,7 @@ _waterbox() {
     local -a cmds items pos opts boot sess
     cmds=(start stop restart status reset autostart update share env
           wake-claude schedule-command version help)
-    boot=(--gui --no-gui --x11 --no-gpu --usb --audio --gamepad --game)
+    boot=(--gui --no-gui --x11 --no-gpu --audio --gamepad --game)
 
     # --env <name>: complete environment names, wherever it appears.
     if [[ "${words[CURRENT-1]}" == --env ]]; then
@@ -8058,7 +8659,8 @@ _waterbox() {
         autostart)
             (( n == 2 )) && { items=(on off status $opts); compadd -a items; } ;;
         share)
-            if (( n == 2 )); then items=(add detach list $opts); compadd -a items
+            if (( n == 2 )); then items=(add detach list usb $opts); compadd -a items
+            elif [[ "${pos[2]}" == usb ]]; then (( n == 3 )) && { items=(add detach list); compadd -a items; }
             else _files -/; fi ;;
         wake-claude)
             if (( n == 2 )); then
@@ -8128,12 +8730,12 @@ while [ $# -gt 0 ]; do
         --no-gui) WATERBOX_GUI=0; CLI_NO_GUI=1; CLI_BOOT_FLAG_USED=1; CLI_FLAGS_SEEN+=("$1"); shift ;;
         --x11)    WATERBOX_GUI=1; WATERBOX_X11=1; CLI_BOOT_FLAG_USED=1; CLI_FLAGS_SEEN+=("$1"); shift ;;
         --no-gpu) WATERBOX_NO_GPU=1; CLI_BOOT_FLAG_USED=1; CLI_FLAGS_SEEN+=("$1"); shift ;;
-        --usb)    WATERBOX_USB=1; CLI_BOOT_FLAG_USED=1; CLI_FLAGS_SEEN+=("$1"); shift ;;
+        --usb)    log_error "--usb was removed; share devices with 'waterbox share usb'" ;;
         --audio)  WATERBOX_AUDIO=1; CLI_BOOT_FLAG_USED=1; CLI_FLAGS_SEEN+=("$1"); shift ;;
         --gamepad) WATERBOX_GAMEPAD=1; CLI_BOOT_FLAG_USED=1; CLI_FLAGS_SEEN+=("$1"); shift ;;
         # Gaming bundle: display (Wayland, with the box's own X11 for X11-only
         # games; plain --gui semantics on an X11-only host), audio, controllers.
-        # Never --usb or --x11: those stay separate, explicit decisions.
+        # Never --x11: that stays a separate, explicit decision.
         --game)   WATERBOX_GUI=1; WATERBOX_AUDIO=1; WATERBOX_GAMEPAD=1; CLI_GAME_FLAG=1
                   CLI_BOOT_FLAG_USED=1; CLI_FLAGS_SEEN+=("$1"); shift ;;
         --here)   WATERBOX_HERE=1; CLI_HERE_FLAG_USED=1; CLI_FLAGS_SEEN+=("$1"); shift ;;
@@ -8191,18 +8793,18 @@ fi
 case "$_cmd" in
     start|"")
         [ "$#" -le 2 ] \
-            || log_error "Usage: waterbox start [<session> | --here] [--env <name>] [--gui|--no-gui|--x11] [--no-gpu] [--usb] [--audio] [--gamepad] [--game]"
+            || log_error "Usage: waterbox start [<session> | --here] [--env <name>] [--gui|--no-gui|--x11] [--no-gpu] [--audio] [--gamepad] [--game]"
         [ "$CLI_HERE_FLAG_USED" != 1 ] || [ "$#" -lt 2 ] \
             || log_error "--here and an explicit session name are mutually exclusive."
         ;;
     restart)
-        [ "$#" -eq 1 ] || log_error "Usage: waterbox restart [--env <name>] [--gui|--no-gui|--x11] [--no-gpu] [--usb] [--audio] [--gamepad] [--game]"
+        [ "$#" -eq 1 ] || log_error "Usage: waterbox restart [--env <name>] [--gui|--no-gui|--x11] [--no-gpu] [--audio] [--gamepad] [--game]"
         [ "$CLI_HERE_FLAG_USED" != 1 ] || log_error "--here is valid with start, not restart."
         ;;
     reset)
         [ "$#" -eq 1 ] || log_error "Usage: waterbox reset"
         [ "$CLI_BOOT_FLAG_USED" != 1 ] && [ "$CLI_HERE_FLAG_USED" != 1 ] \
-            || log_error "Display, GPU, USB, audio, gamepad and --here options are not valid with reset."
+            || log_error "Display, GPU, audio, gamepad and --here options are not valid with reset."
         ;;
     stop|status|setup|refresh-config|update|version|--version|-v|help|--help|-h|_sessions)
         [ "$#" -eq 1 ] || log_error "Unexpected argument '${2:-}' after '$_cmd'. See 'waterbox --help'."
@@ -8231,11 +8833,19 @@ case "$_cmd" in
         [ "${#CLI_FLAGS_SEEN[@]}" -eq 0 ] \
             || log_error "Option '${CLI_FLAGS_SEEN[0]}' is not valid with share. Use '--' before a path that begins with '--'."
         case "${2:-}" in
-            "")          [ "$#" -eq 1 ] || log_error "Usage: waterbox share [add|detach|list] [path]" ;;
+            "")          [ "$#" -eq 1 ] || log_error "Usage: waterbox share [add|detach|list] [path] | share usb [add|detach|list]" ;;
             list)        [ "$#" -eq 2 ] || log_error "Usage: waterbox share list" ;;
             add|del|detach)
                 [ "$#" -eq 3 ] || log_error "Usage: waterbox share ${2} <path>" ;;
-            *)           log_error "Usage: waterbox share [add|detach|list] [path]" ;;
+            usb)
+                case "${3:-}" in
+                    "")         [ "$#" -eq 2 ] || log_error "Usage: waterbox share usb [add [vid:pid[:serial]] | detach <vid:pid:serial:port> | list]" ;;
+                    list)       [ "$#" -eq 3 ] || log_error "Usage: waterbox share usb list" ;;
+                    add)        [ "$#" -le 4 ] || log_error "Usage: waterbox share usb add [vid:pid[:serial]]" ;;
+                    del|detach) [ "$#" -eq 4 ] || log_error "Usage: waterbox share usb detach <vid:pid:serial:port>" ;;
+                    *)          log_error "Usage: waterbox share usb [add [vid:pid[:serial]] | detach <vid:pid:serial:port> | list]" ;;
+                esac ;;
+            *)           log_error "Usage: waterbox share [add|detach|list] [path] | share usb [add|detach|list]" ;;
         esac
         ;;
     wake-claude)
@@ -8344,11 +8954,18 @@ case "${1:-start}" in
     _sessions)      list_sessions_quiet ;;   # hidden: used by shell completion
     share)
         case "$2" in
-            "")           share_manager ;;
+            "")           share_chooser ;;
             add)          manage_share add "$3" ;;
             del|detach)   manage_share detach "$3" ;;
-            list)         list_shares ;;
-            *)            log_error "Usage: waterbox share [add|detach|list] [path]  (bare 'share' opens the manager; 'share --help' for details)" ;;
+            list)         list_shares; list_usb ;;
+            usb)
+                case "${3:-}" in
+                    "")         usb_manager ;;
+                    add)        manage_usb add "${4:-}" ;;
+                    del|detach) manage_usb detach "$4" ;;
+                    list)       list_usb ;;
+                esac ;;
+            *)            log_error "Usage: waterbox share [add|detach|list] [path] | share usb [add|detach|list]  (bare 'share' opens the chooser; 'share --help' for details)" ;;
         esac
         ;;
     wake-claude)
