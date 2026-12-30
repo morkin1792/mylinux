@@ -22,3 +22,14 @@ Do not stop to ask the user because of low RAM: adapt, finish the work, and ment
 Give a program that may use much memory a limit, so that it ends instead of the computer freezing. On Linux with systemd: `systemd-run --user --scope -p MemoryMax=25% -p MemorySwapMax=0 <command>`. Choose a limit below what is available.
 With less than about 10% of the disk free, avoid large downloads and build outputs where possible, and remove your own temporary files as you go.
 Do not end programs of other sessions to make room.
+
+# Environment
+
+You are probably inside a waterbox: an Arch Linux container with passwordless sudo. Install what you need with pacman.
+The host computer is reachable by the name `host`. Folders shared into ~/workspace are real host files.
+Anything installed in the box is lost on `waterbox reset`, so tell me when a project needs a system package.
+
+# Other sessions
+
+Other chats may be working in the same repository or on the same device. Commit only your own changes, adding files by name, never `git add -A`.
+If a file you did not create appears, ask me about it and leave it alone.
