@@ -93,6 +93,24 @@ extract "cat <<'AGENTENV'" '^AGENTENV$' "$TMP/agent-body.zsh"
 if command -v zsh >/dev/null 2>&1; then
     zsh -n "$TMP/agent-env.zsh"
     ok "generated agent-env zsh syntax"
+    # A new account gets the base CLAUDE.md; an existing one never does, and a failed
+    # download still creates the account.
+    [[ -s "$HERE/../default-CLAUDE.md" ]] || fail "default-CLAUDE.md is missing"
+    mkdir -p "$TMP/ae-home/.agent-env/claude/old"
+    (cd "$TMP" && env -u TMUX -u AGENT_ENV_PROFILE -u CLAUDE_ENV_PROFILE \
+        HOME="$TMP/ae-home" zsh -fc '
+            source "$1"
+            AGENT_ENV_CLAUDE_MD_URL="file://$2"
+            agent-env add new; agent-env add old; agent-env load old
+            AGENT_ENV_CLAUDE_MD_URL="file://$2.missing"
+            agent-env add offline' zsh "$TMP/agent-env.zsh" "$HERE/../default-CLAUDE.md") > "$TMP/ae.out" 2>&1 \
+        || fail "agent-env add: $(cat "$TMP/ae.out")"
+    ae="$TMP/ae-home/.agent-env/claude"
+    cmp -s "$HERE/../default-CLAUDE.md" "$ae/new/CLAUDE.md" || fail "new account did not get the base CLAUDE.md"
+    [[ ! -e "$ae/old/CLAUDE.md" ]] || fail "existing account was given a CLAUDE.md"
+    [[ -d "$ae/offline" && -z "$(find "$ae/offline" -name 'CLAUDE.md*')" ]] || fail "failed CLAUDE.md download left a file"
+    assert_has "$(cat "$TMP/ae.out")" "To add it later:" "failed CLAUDE.md download is reported"
+    ok "agent-env gives the base CLAUDE.md to new accounts only"
 else
     skip_test "generated agent-env zsh syntax (zsh unavailable)"
 fi

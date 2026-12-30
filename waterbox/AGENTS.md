@@ -573,6 +573,20 @@ in that file before any interactive `claude` launch. Keep it guest-side: a
 host-root rewrite of this guest-controlled file would need the full jail-write
 discipline for no added benefit.
 
+A new account starts with `default-CLAUDE.md` from this directory as its Claude
+Code `CLAUDE.md`, downloaded from GitHub at creation: by `install_agent_env` for
+the first account and by the in-box `agent-env add` for later ones. It is content,
+not a runtime piece, so it is a deliberate exception to the single-file rule, and a
+failed download only warns.
+
+- Only creation may write it. Never add it to `_agent_env_select` or a refresh
+  path: those run for existing accounts, which must stay as they are.
+- Do not place it in the agent home directory as a template: Claude Code also reads
+  `~/.claude/CLAUDE.md` as project memory for folders below the home directory, so
+  every existing account would get it.
+- The repository copy is not named `CLAUDE.md`, so that it is not loaded as
+  instructions for this project.
+
 Deleting the active/default profile must:
 
 - succeed even if `.default` is already absent;

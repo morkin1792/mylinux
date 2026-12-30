@@ -4,7 +4,7 @@
 
 set -e
 
-WATERBOX_VERSION="1.24"
+WATERBOX_VERSION="1.25"
 
 # Absolute path to this script, recorded so the shell-completion snippet can fall
 # back to it when 'waterbox' isn't on $PATH (e.g. run by ./waterbox, or moved).
@@ -28,6 +28,8 @@ CONTAINER_WORKSPACE="/home/$USER_NAME/workspace"
 # in the background (throttled) and shows a one-line WARN when upstream is newer;
 # `waterbox update` fetches this and overwrites SELF_PATH.
 UPDATE_URL="https://raw.githubusercontent.com/morkin1792/mylinux/master/waterbox/waterbox"
+# Base CLAUDE.md every NEW agent-env account starts with (existing ones are left alone).
+CLAUDE_MD_URL="${UPDATE_URL%/*}/default-CLAUDE.md"
 PROJECT_URL="https://github.com/morkin1792/mylinux"
 UPDATE_CHECK_FILE="$CONFIG_DIR/latest_version"   # cached upstream version (bg-refreshed)
 UPDATE_CHECK_INTERVAL=86400                       # seconds between background checks (24h)
@@ -1561,6 +1563,7 @@ AGENTENV_HEAD
         printf 'AGENT_ENV_REGISTRY=(\n'
         for row in "${AGENTS[@]}"; do printf "    '%s'\n" "$row"; done
         printf ')\n'
+        printf "AGENT_ENV_CLAUDE_MD_URL='%s'\n" "$CLAUDE_MD_URL"
         cat <<'AGENTENV'
 
 # Field <n> (1-based) of agent <key>; and the list of every/installed agent key.
@@ -1802,7 +1805,7 @@ _agent_env_help() {
     print "usage:"
     print "  agent-env                 interactive account menu (a new · d delete · s status · q quit)"
     print "  agent-env load <name>     switch this shell to account <name>"
-    print "  agent-env add <name>      create account <name> and switch to it"
+    print "  agent-env add <name>      create account <name> (with the base CLAUDE.md) and switch to it"
     print "  agent-env default [name]  show or set the account new sessions start on"
     print "  agent-env usage           show plan usage for every account"
     print "  agent-env delete <name>   delete an account's logins (shared chats are kept)"
@@ -1832,8 +1835,24 @@ _agent_env_valid_new_name() {
     [[ -n "$1" && ${#1} -le 128 && "$1" != .* && "$1" != -* && "$1" != *[^A-Za-z0-9._-]* ]]
 }
 
+# Give a just-created account the base CLAUDE.md from GitHub. Only creation calls
+# this, so accounts that already exist never change. Best effort: offline, the
+# account still works and the printed command adds the file later.
+_agent_env_add_claude_md() {   # $1 = account name
+    local f="$AGENT_ENV_HOME/claude/$1/CLAUDE.md"
+    [[ -e "$f" || -L "$f" ]] && return 0
+    if curl -fsSL --max-time 15 "$AGENT_ENV_CLAUDE_MD_URL" -o "$f.tmp" 2>/dev/null && [[ -s "$f.tmp" ]]; then
+        mv "$f.tmp" "$f"
+    else
+        rm -f "$f.tmp"
+        print "Could not download the base CLAUDE.md. To add it later:"
+        print -r -- "    curl -fsSL $AGENT_ENV_CLAUDE_MD_URL -o ${(q)f}"
+    fi
+    return 0
+}
+
 _agent_env_create() {   # $1 = account name; created if missing, then selected
-    local name="$1"; local -a ps
+    local name="$1" new=0; local -a ps
     if ! _agent_env_valid_new_name "$name"; then
         print "Invalid account name: '$name' (use letters, digits, ., _ or -; do not start with . or -)"; return 1
     fi
@@ -1841,9 +1860,11 @@ _agent_env_create() {   # $1 = account name; created if missing, then selected
     if (( ${ps[(I)$name]} )); then
         print "Account '$name' already exists — switching to it."
     else
+        new=1
         print "Created account '$name' (sign each agent in once: run 'claude', then 'codex')."
     fi
     _agent_env_select "$name"   # creates + seeds the slot for every agent
+    (( new )) && _agent_env_add_claude_md "$name"
     print "Active account: $name"
 }
 
@@ -2147,7 +2168,7 @@ install_agent_env() {
     write_agent_env_zsh
     # Auto-create the 'personal' account once, with a slot per agent seeded from
     # that agent's defaults.
-    local key hdir sfile dir home="$JAIL_ROOT/home/$USER_NAME"
+    local key hdir sfile dir tmpfile home="$JAIL_ROOT/home/$USER_NAME"
     for key in $(_agent_keys); do
         dir="$home/.agent-env/$key/personal"
         hdir="$home/$(_agent_field "$key" 6)"
@@ -2158,6 +2179,15 @@ install_agent_env() {
         sudo mkdir -p "$dir"
         if [ -f "$hdir/$sfile" ]; then sudo cp "$hdir/$sfile" "$dir/$sfile"; fi
     done
+    # Same base CLAUDE.md 'agent-env add' gives later accounts (best effort).
+    dir="$home/.agent-env/claude/personal"
+    tmpfile=$(mktemp)
+    if curl -fsSL --max-time 15 "$CLAUDE_MD_URL" -o "$tmpfile" 2>/dev/null && [ -s "$tmpfile" ]; then
+        wb_tee "$dir/CLAUDE.md" < "$tmpfile"
+    else
+        log_warn "Could not download the base CLAUDE.md from $CLAUDE_MD_URL — account 'personal' starts without it."
+    fi
+    rm -f "$tmpfile"
     sudo chown -R 1000:1000 "$home/.agent-env"
     # Pre-1.9 path kept as a symlink (relative, so it resolves both on the host and
     # inside the box) — old backups, docs and any lingering unit still find it.
