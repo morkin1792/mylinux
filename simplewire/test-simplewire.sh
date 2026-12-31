@@ -175,4 +175,69 @@ drop=$(grep -n -- '-i wg0 -o wg0 -s 10.8.0.3/32 -m comment .* -j DROP' <<<"$rule
 [ -n "$esc" ] && [ -n "$drop" ] && [ "$esc" -gt "$drop" ] \
     || { echo "FAIL gateway escape at $esc does not sit above the isolation DROP at $drop"; exit 1; }
 
+# --- proxied device --------------------------------------------------------
+cat > "$WG_CONF" <<'EOF'
+[Interface]
+### BEGIN peer phone
+[Peer]
+# reach-peers = no
+# proxy = 10.8.0.2:8080
+AllowedIPs = 10.8.0.3/32, fd42:42:42::3/128
+### END peer phone
+EOF
+has_ip6() { :; }
+
+# With python3 the traffic goes to the relay here, and the device itself gets no
+# path to the proxy machine — the relay is what talks to it.
+has_relay() { :; }
+build_rules
+rules=$(printf '%s\n' "${RULES[@]}")
+grep -q -- "-s 10.8.0.3 .*--dports 80,443 .* -j REDIRECT --to-ports $RELAY_PORT" <<<"$rules" \
+    || { echo "FAIL proxied device is not redirected to the relay"; exit 1; }
+grep -q -- '-d 10.8.0.2 ' <<<"$rules" \
+    && { echo "FAIL proxied device can reach the proxy machine directly"; exit 1; }
+want relay "$(relay_args)" "10.8.0.3=10.8.0.2:8080" "arguments"
+
+# Without it, the old way: straight to the proxy, and above the isolation DROP.
+has_relay() { false; }
+build_rules
+rules=$(printf '%s\n' "${RULES[@]}")
+grep -q -- '-s 10.8.0.3 .* -j DNAT --to-destination 10.8.0.2:8080' <<<"$rules" \
+    || { echo "FAIL no DNAT to the proxy when there is no relay"; exit 1; }
+open=$(grep -n -- '-s 10.8.0.3 -d 10.8.0.2 .* -j ACCEPT' <<<"$rules" | cut -d: -f1)
+drop=$(grep -n -- '-s 10.8.0.3/32 -m comment .* -j DROP' <<<"$rules" | cut -d: -f1)
+[ -n "$open" ] && [ -n "$drop" ] && [ "$open" -gt "$drop" ] \
+    || { echo "FAIL proxy ACCEPT at $open does not sit above the isolation DROP at $drop"; exit 1; }
+
+# IPv6 is refused, not dropped, and TCP gets its reset ahead of the catch-all.
+rst=$(grep -n -- 'ip6tables filter INPUT .* tcp-reset' <<<"$rules" | cut -d: -f1)
+all=$(grep -n -- 'ip6tables filter INPUT .* icmp6-port-unreachable' <<<"$rules" | cut -d: -f1)
+[ -n "$rst" ] && [ -n "$all" ] && [ "$rst" -gt "$all" ] \
+    || { echo "FAIL IPv6 tcp-reset at $rst does not sit above the catch-all at $all"; exit 1; }
+
+# The relay has to find the host name whatever the first bytes look like.
+if command -v python3 >/dev/null; then
+    RELAY_PY="$RELAY_PY" python3 -I - <<'EOF'
+import os, ssl
+ns = {"__name__": "relay"}
+exec(os.environ["RELAY_PY"], ns)
+target = ns["target"]
+def hello(name):
+    c = ssl.create_default_context(); c.check_hostname = False
+    i, o = ssl.MemoryBIO(), ssl.MemoryBIO()
+    s = c.wrap_bio(i, o, server_hostname=name)
+    try: s.do_handshake()
+    except ssl.SSLWantReadError: pass
+    return o.read()
+h = hello("api.example.com")
+assert target(h) == "api.example.com"
+assert all(target(h[:n]) is None for n in range(len(h)))   # arrives in pieces
+assert target(hello(None)) == ""                           # no server name
+assert target(b"GET / HTTP/1.1\r\nA: b\r\nHost: example.com:80\r\n\r\n") == "example.com"
+assert target(b"GET / HTTP/1.1\r\nHost: exa") is None
+assert target(b"GET / HTTP/1.1\r\nHost: a/b\r\n\r\n") == ""  # never pass junk to the proxy
+assert target(b"\x00\x01binary") == ""
+EOF
+fi
+
 echo "PASS"

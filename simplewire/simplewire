@@ -21,16 +21,20 @@
 #     via `PostUp = wg set %i private-key <file>`; client private keys live only in
 #     their own 0600 files under /etc/wireguard/clients.
 #   * IPv4 tunnel only. Clients also get a ULA IPv6 address and AllowedIPs ::/0, so
-#     IPv6 traffic is pulled into the tunnel and dropped at the server rather than
-#     leaking out over the client's own IPv6 connection.
+#     IPv6 traffic is pulled into the tunnel and refused at the server rather than
+#     leaking out over the client's own IPv6 connection. Refused, not dropped: an
+#     app that tries IPv6 falls back to IPv4 at once instead of hanging.
 #   * Default iptables policies are never touched — this cannot lock you out of SSH.
 #     Every rule it adds carries the comment "simplewire" so you can audit/remove
 #     them by hand:  iptables-save | grep simplewire
 #   * A device's web traffic can be diverted to an intercepting proxy running on
-#     another device on the VPN (menu option 6) — Burp Suite with "invisible
-#     proxying", or mitmproxy. tcp/80 and tcp/443 are DNAT'd to it and udp/443 is
-#     rejected so QUIC cannot slip past. The device itself is configured with
-#     nothing, which is what makes it work on apps that ignore proxy settings.
+#     another device on the VPN (menu option 6) — Burp Suite or mitmproxy, with an
+#     ordinary listener. tcp/80 and tcp/443 go through a small relay on this
+#     server, which asks the proxy for each destination the way a browser does,
+#     and udp/443 is rejected so QUIC cannot slip past. The device itself is
+#     configured with nothing, which is what makes it work on apps that ignore
+#     proxy settings. The relay needs python3; without it the traffic is DNAT'd
+#     to the proxy as it is, and the proxy needs "invisible proxying".
 #   * Each device is either full-tunnel (AllowedIPs 0.0.0.0/0 — the VPN is its
 #     default gateway) or split-tunnel (AllowedIPs = the tunnel subnet only, its
 #     normal internet untouched). Asked at add time, changed later with menu
@@ -89,6 +93,9 @@ TAG=simplewire
 V6_NET="fd42:42:42::"          # ULA prefix used inside the tunnel (blackholed v6)
 GW_TABLE=51821                 # policy-routing table for devices that exit via another device
 GW_PRIO=100                    # its ip-rule priority: after 'local' (0), before 'main' (32766)
+V6_TABLE=51822                 # delivers the tunnel's IPv6 to this server, where it is refused
+RELAY_PORT=51080               # tcp port of the proxy relay, on the tunnel address only
+RELAY_UNIT=/etc/systemd/system/simplewire-relay.service
 
 # ---------------------------------------------------------------- helpers ----
 
@@ -366,6 +373,9 @@ choose_ports() {
 
 # ------------------------------------------------------------- iptables ------
 
+has_ip6()   { ip6tables -L -n >/dev/null 2>&1; }
+has_relay() { command -v python3 >/dev/null 2>&1; }
+
 # Rules are "<command> <table> <chain> <spec…>". The comment match is part of
 # the spec so that -C / -D match exactly what -I inserted.
 build_rules() {
@@ -386,9 +396,18 @@ build_rules() {
     # where a host image has it on, the isolation DROPs below would be bypassed
     # entirely — they are iptables, and peer-to-peer over fd42:42:42::/64 is
     # ip6tables. Skipped on hosts built without IPv6.
-    if ip6tables -L -n >/dev/null 2>&1; then
+    #
+    # REJECT, not DROP: an app that tries an IPv6 address first, or after IPv4
+    # failed once, otherwise sits in connect() for minutes. The answers come from
+    # INPUT because with IPv6 forwarding off — the usual case — the kernel throws
+    # the packet away before FORWARD is ever consulted; apply_routes steers the
+    # tunnel's IPv6 to this server for that reason.
+    #
+    # ORDER: the tcp-reset lands above the catch-all.
+    if has_ip6; then
         RULES+=("ip6tables filter FORWARD -i $WG_IF -m comment --comment $TAG -j DROP")
-        RULES+=("ip6tables filter INPUT -i $WG_IF -m comment --comment $TAG -j DROP")
+        RULES+=("ip6tables filter INPUT -i $WG_IF -m comment --comment $TAG -j REJECT --reject-with icmp6-port-unreachable")
+        RULES+=("ip6tables filter INPUT -i $WG_IF -p tcp -m comment --comment $TAG -j REJECT --reject-with tcp-reset")
     fi
     # Devices answered "n" at add time cannot OPEN a connection to the others.
     # The reverse direction stays open on purpose: the isolated device is the
@@ -441,12 +460,16 @@ build_rules() {
         [ -n "$ip" ] || continue
         RULES+=("iptables filter FORWARD -i $WG_IF -o $WAN_IF -s $ip/32 -m comment --comment $TAG -j REJECT --reject-with icmp-net-unreachable")
     done < <(split_tunnel_ips)
-    # Transparent proxying. Burp ("invisible proxying") and mitmproxy recover the
-    # real destination from the Host header and the TLS SNI rather than from
-    # SO_ORIGINAL_DST, which is why the proxy can sit on a different machine than
-    # the one doing the NAT — a plain DNAT to it is enough. The device needs no
-    # proxy settings at all, so apps that ignore them (Flutter's HttpClient being
-    # the usual offender) are caught too.
+    # Transparent proxying. The device needs no proxy settings at all, so apps
+    # that ignore them (Flutter's HttpClient being the usual offender) are caught
+    # too. The connection goes to the relay on this server (see RELAY_PY), which
+    # reads where it was heading and asks the proxy for it with CONNECT.
+    #
+    # Without python3 there is no relay, and the traffic is DNAT'd to the proxy
+    # as it is. The proxy then has to work out the destination from the Host
+    # header and the TLS SNI ("invisible proxying" in Burp). That mode costs
+    # something: Burp only speaks HTTP/1.1 in it, and ends a response that came
+    # without a length by cutting the connection, which some apps take as an error.
     #
     # ORDER: these go last in the array, so they land at the TOP of their chains
     # — above the isolation DROPs, which would otherwise block a fenced-off
@@ -455,18 +478,23 @@ build_rules() {
         [ -n "$dev" ] || continue
         # Excluding the tunnel subnet keeps device-to-device traffic, and traffic
         # to this server, off the proxy — only outbound web traffic is diverted.
-        RULES+=("iptables nat PREROUTING -i $WG_IF -s $dev ! -d $SUBNET -p tcp -m multiport --dports 80,443 -m comment --comment $TAG -j DNAT --to-destination $px:$port")
+        if has_relay; then
+            RULES+=("iptables nat PREROUTING -i $WG_IF -s $dev ! -d $SUBNET -p tcp -m multiport --dports 80,443 -m comment --comment $TAG -j REDIRECT --to-ports $RELAY_PORT")
+            RULES+=("iptables filter INPUT -i $WG_IF -s $dev -p tcp --dport $RELAY_PORT -m comment --comment $TAG -j ACCEPT")
+        else
+            RULES+=("iptables nat PREROUTING -i $WG_IF -s $dev ! -d $SUBNET -p tcp -m multiport --dports 80,443 -m comment --comment $TAG -j DNAT --to-destination $px:$port")
+            # nat/PREROUTING has already rewritten the destination by the time the
+            # packet reaches FORWARD, so matching the proxy port here grants an
+            # isolated device exactly its proxy and nothing else on that machine —
+            # no SSH, no file shares, no dev servers. Replies need no rule: the
+            # isolation DROP above is source-scoped, so inbound is never blocked.
+            RULES+=("iptables filter FORWARD -i $WG_IF -o $WG_IF -s $dev -d $px -p tcp --dport $port -m comment --comment $TAG -j ACCEPT")
+        fi
         # QUIC sails straight past an HTTP proxy, so a proxied device must not be
         # allowed to speak it — otherwise a large share of its traffic silently
         # bypasses the intercept and nothing looks wrong. REJECT rather than DROP
         # so clients fall back to TCP at once instead of waiting for a timeout.
         RULES+=("iptables filter FORWARD -i $WG_IF -s $dev -p udp --dport 443 -m comment --comment $TAG -j REJECT --reject-with icmp-port-unreachable")
-        # nat/PREROUTING has already rewritten the destination by the time the
-        # packet reaches FORWARD, so matching the proxy port here grants an
-        # isolated device exactly its proxy and nothing else on that machine —
-        # no SSH, no file shares, no dev servers. Replies need no rule: the
-        # isolation DROP above is source-scoped, so inbound is never blocked.
-        RULES+=("iptables filter FORWARD -i $WG_IF -o $WG_IF -s $dev -d $px -p tcp --dport $port -m comment --comment $TAG -j ACCEPT")
     done < <(proxied_peers)
     # Extra ports are DNAT'd to the real listen port, so one wg instance answers
     # on several ports and a client can just switch its Endpoint if one is
@@ -489,7 +517,17 @@ apply_routes() {  # apply_routes add|del
     # real rule set gets anywhere near this many.
     while [ "$n" -lt 64 ] && ip rule del lookup "$GW_TABLE" 2>/dev/null; do n=$((n+1)); done
     ip route flush table "$GW_TABLE" 2>/dev/null || true
+    n=0
+    while [ "$n" -lt 64 ] && ip -6 rule del lookup "$V6_TABLE" 2>/dev/null; do n=$((n+1)); done
+    ip -6 route flush table "$V6_TABLE" 2>/dev/null || true
     [ "$action" = add ] || return 0
+    # Whatever IPv6 address a device asks for, it arrives here and INPUT refuses
+    # it. Only for traffic coming in from the tunnel; the server's own IPv6 is
+    # untouched. '|| true': without it the packets are still dropped, just slower.
+    if has_ip6; then
+        ip -6 route replace local default dev lo table "$V6_TABLE" 2>/dev/null \
+            && ip -6 rule add iif "$WG_IF" lookup "$V6_TABLE" priority "$GW_PRIO" 2>/dev/null || true
+    fi
     [ -n "$(gateway_users)" ] || return 0
 
     # "out $WG_IF" is the whole route: WireGuard then picks the peer by looking
@@ -504,24 +542,228 @@ apply_routes() {  # apply_routes add|del
     done < <(gateway_users)
 }
 
+# "del" removes everything carrying our comment rather than what build_rules
+# would produce now, so rules written by an older version of this script, or for
+# a device that is gone, never stay behind.
 apply_rules() {  # apply_rules add|del
     local action=$1 r cmd table chain spec
-    build_rules
-    for r in "${RULES[@]}"; do
-        cmd=${r%% *};   r=${r#* }
-        table=${r%% *}; r=${r#* }
-        chain=${r%% *}; spec=${r#* }
-        # shellcheck disable=SC2086  # deliberate word splitting of the rule spec
-        if [ "$action" = add ]; then
+    if [ "$action" = add ]; then
+        build_rules
+        for r in "${RULES[@]}"; do
+            cmd=${r%% *};   r=${r#* }
+            table=${r%% *}; r=${r#* }
+            chain=${r%% *}; spec=${r#* }
+            # shellcheck disable=SC2086  # deliberate word splitting of the rule spec
             "$cmd" -t "$table" -C "$chain" $spec 2>/dev/null || \
             "$cmd" -t "$table" -I "$chain" 1 $spec
-        else
-            while "$cmd" -t "$table" -C "$chain" $spec 2>/dev/null; do
-                "$cmd" -t "$table" -D "$chain" $spec
+        done
+    else
+        for cmd in iptables ip6tables; do
+            for table in nat filter; do
+                while read -r spec; do
+                    # shellcheck disable=SC2086  # as above
+                    "$cmd" -t "$table" -D ${spec#-A } || true
+                done < <("$cmd-save" -t "$table" 2>/dev/null | grep -E -- "--comment \"?$TAG\"?( |\$)" || true)
             done
-        fi
-    done
+        done
+    fi
     apply_routes "$action"
+    [ "$action" = del ] || sync_relay
+}
+
+# ----------------------------------------------------------- proxy relay -----
+#
+# Takes the connections of proxied devices and hands them to the proxy the way a
+# browser with a proxy setting would: CONNECT <host>:<port>, then the untouched
+# bytes. The kernel knows where each one was going (SO_ORIGINAL_DST); the name
+# comes from the TLS server name or the Host header, so the proxy shows names
+# and not addresses. A proxy that refuses CONNECT gets the connection again
+# without it, which is what a listener that only does invisible proxying wants.
+#
+# argv: <listen-ip> <listen-port> <device-ip>=<proxy-ip>:<port>...
+# shellcheck disable=SC2016
+RELAY_PY='
+import asyncio, re, socket, struct, sys
+
+def target(b):
+    "Host name in the first bytes. None: more bytes are needed. Empty: no name."
+    if not b: return None
+    name = ""
+    if b[0] == 0x16:
+        if len(b) < 5 or len(b) < 5 + struct.unpack(">H", b[3:5])[0]: return None
+        try:
+            p = 43
+            p += 1 + b[p]
+            p += 2 + struct.unpack(">H", b[p:p+2])[0]
+            p += 1 + b[p]
+            end = p + 2 + struct.unpack(">H", b[p:p+2])[0]
+            p += 2
+            while p + 4 <= end:
+                kind, size = struct.unpack(">HH", b[p:p+4])
+                if kind == 0:
+                    name = b[p+9:p+4+size].decode("latin1")
+                    break
+                p += 4 + size
+        except (IndexError, struct.error):
+            pass
+    elif b[:1].isalpha():
+        if b"\r\n\r\n" not in b and len(b) < 65536: return None
+        m = re.search(rb"\r\nhost:[ \t]*([^\s:]+)", b, re.I)
+        if m: name = m.group(1).decode("latin1")
+    return name if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,252}", name) else ""
+
+async def first_bytes(r):
+    b = b""
+    async def fill():
+        nonlocal b
+        while target(b) is None:
+            d = await r.read(65536)
+            if not d: return
+            b += d
+    try: await asyncio.wait_for(fill(), 5)
+    except asyncio.TimeoutError: pass
+    return b
+
+def keepalive(w):
+    s = w.get_extra_info("socket")
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+
+async def dial(proxy):
+    r, w = await asyncio.wait_for(asyncio.open_connection(*proxy), 10)
+    keepalive(w)
+    return r, w
+
+async def connect(proxy, host, port):
+    r, w = await dial(proxy)
+    try:
+        w.write(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+        head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 30)
+        if re.match(rb"HTTP/1\.\d 2\d\d", head): return r, w
+    except (OSError, EOFError, asyncio.TimeoutError, asyncio.LimitOverrunError):
+        pass
+    w.transport.abort()
+    return await dial(proxy)
+
+async def pump(r, w):
+    while True:
+        d = await r.read(65536)
+        if not d: break
+        w.write(d)
+        await w.drain()
+    if w.can_write_eof(): w.write_eof()
+
+silent = set()
+async def serve(r, w):
+    up = None
+    try:
+        sock = w.get_extra_info("socket")
+        raw = sock.getsockopt(socket.SOL_IP, 80, 16)
+        ip, port = socket.inet_ntoa(raw[4:8]), struct.unpack(">H", raw[2:4])[0]
+        proxy = proxies.get(w.get_extra_info("peername")[0])
+        if proxy is None or (ip, port) == sock.getsockname(): return
+        keepalive(w)
+        head = await first_bytes(r)
+        try:
+            ur, up = await connect(proxy, target(head) or ip, port)
+        except (OSError, asyncio.TimeoutError) as e:
+            if proxy not in silent:
+                silent.add(proxy)
+                print("proxy %s:%d does not answer: %s" % (*proxy, e or "timeout"), flush=True)
+            return
+        silent.discard(proxy)
+        up.write(head)
+        await asyncio.gather(pump(r, up), pump(ur, w))
+    except OSError:
+        pass
+    finally:
+        for x in (w, up):
+            if x is None: continue
+            if x is w and up is None: x.transport.abort()
+            else: x.close()
+
+async def main():
+    server = await asyncio.start_server(serve, sys.argv[1], int(sys.argv[2]), backlog=512)
+    async with server: await server.serve_forever()
+
+if __name__ == "__main__":
+    proxies = {}
+    for pair in sys.argv[3:]:
+        dev, px = pair.split("=")
+        host, port = px.split(":")
+        proxies[dev] = (host, int(port))
+    asyncio.run(main())
+'
+
+relay_args() { proxied_peers | awk '{print $1 "=" $2 ":" $3}'; }
+
+# Foreground process of the unit below. Needs no privileges: the port is high
+# and SO_ORIGINAL_DST is open to everybody.
+run_relay() {
+    local pairs
+    mapfile -t pairs < <(relay_args)
+    [ "${#pairs[@]}" -gt 0 ] || die "no proxied devices"
+    exec setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
+        python3 -I -c "$RELAY_PY" "$SERVER_IP" "$RELAY_PORT" "${pairs[@]}"
+}
+
+# Starts, restarts or stops the relay to match the peer list. The unit carries
+# the device list and a checksum of the code, so it is only restarted — which
+# cuts the connections it holds — when one of them really changed.
+sync_relay() {
+    local pairs unit self
+    pairs=$(relay_args | tr '\n' ' ')
+    if [ -z "$pairs" ] || ! has_relay; then
+        [ -f "$RELAY_UNIT" ] || return 0
+        systemctl stop --no-block simplewire-relay 2>/dev/null || true
+        rm -f "$RELAY_UNIT"
+        systemctl daemon-reload || true
+        return 0
+    fi
+    self=$(readlink -f "$0")
+    unit="# Written by simplewire. Devices: $pairs
+# Code: $(printf '%s' "$RELAY_PY" | cksum | tr -d ' ')
+[Unit]
+Description=simplewire proxy relay
+After=wg-quick@$WG_IF.service
+PartOf=wg-quick@$WG_IF.service
+
+[Service]
+ExecStart=\"$self\" --relay
+Restart=always
+RestartSec=2
+LimitNOFILE=65536"
+    if [ "$(cat "$RELAY_UNIT" 2>/dev/null)" = "$unit" ] \
+        && systemctl is-active --quiet simplewire-relay; then return 0; fi
+    printf '%s\n' "$unit" > "$RELAY_UNIT"
+    systemctl daemon-reload || true
+    # --no-block: this also runs from wg-quick's PostUp, and the relay waits for
+    # that very unit to finish starting. No [Install] section either — PostUp is
+    # what starts it at boot.
+    systemctl restart --no-block simplewire-relay || true
+}
+
+# Asked where a proxy is chosen, because it decides how the proxy must be set up.
+offer_relay() {
+    local pm
+    has_relay && return 0
+    printf '\n  python3 is not installed here. With it, the proxy needs no special\n'
+    printf '  setup; without it, it must have invisible/transparent mode on.\n'
+    pm=$(detect_pm) && confirm_yes "  Install python3?" || return 0
+    case $pm in
+        apt-get) DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 ;;
+        pacman)  pacman -Sy --needed --noconfirm python ;;
+        dnf)     dnf install -y -q python3 ;;
+        zypper)  zypper --non-interactive --quiet install python3 ;;
+    esac || info "could not install it — continuing without"
+}
+
+proxy_hint() {  # proxy_hint <ip:port> — how the proxy itself has to be set up
+    if has_relay; then
+        info "the proxy must listen on $1; an ordinary listener is enough"
+    else
+        info "the proxy must listen on $1 and have invisible/transparent mode on"
+    fi
 }
 
 # Rules are NOT persisted through a distro package. wg0.conf carries
@@ -642,9 +884,8 @@ split_tunnel_ips() {  # tunnel IPv4 of every device that must not route the inte
         /^### END peer /           {if (sp && ip != "") print ip}' "$WG_CONF"
 }
 
-# A device's web traffic can be DNAT'd to an intercepting proxy running on
-# another device on the VPN — Burp Suite with "invisible proxying" enabled, or
-# mitmproxy. Recorded per device as "# proxy = <ip>:<port>".
+# A device's web traffic can be sent to an intercepting proxy running on another
+# device on the VPN — Burp Suite or mitmproxy. Recorded per device as "# proxy = <ip>:<port>".
 peer_proxy() {  # peer_proxy <name> -> "<ip>:<port>", empty if not proxied
     awk -v w="$1" '
         $0 == "### BEGIN peer " w {f=1}
@@ -1295,7 +1536,7 @@ EOF
     printf '  source address from it, not just its own.\n'
 }
 
-# The DNAT lands the traffic on the proxy machine, but that machine's own
+# The traffic reaches the proxy machine, but that machine's own
 # firewall still has to accept it, and a Burp box is exactly the kind of laptop
 # that has one. Printed rather than applied: it is a different machine.
 show_proxy_open() {  # show_proxy_open <proxy-ip:port> <device-name> <device-ip>
@@ -1307,12 +1548,18 @@ show_proxy_open() {  # show_proxy_open <proxy-ip:port> <device-name> <device-ip>
     printf '\n  If %s does not answer on %s, its firewall is the usual reason.\n' \
         "${who:-the machine at $host}" "$port"
     printf '  Run this there:\n\n'
-    # The DNAT rewrites the destination, not the source, so packets reach the
-    # proxy still carrying the device's own tunnel address — which makes the
-    # rule exact instead of opening the port to the whole VPN.
-    printf '    sudo iptables -I INPUT 1 -s %s -p tcp --dport %s -j ACCEPT\n\n' "$devip" "$port"
-    printf '  That is %s only. Proxying another device to the same proxy needs\n' "$dev"
-    printf '  the same line again with its address — this option prints it.\n'
+    if has_relay; then
+        # The relay opens the connection, so it comes from this server.
+        printf '    sudo iptables -I INPUT 1 -s %s -p tcp --dport %s -j ACCEPT\n\n' "$SERVER_IP" "$port"
+        printf '  That is this server, which connects on behalf of every proxied device.\n'
+    else
+        # The DNAT rewrites the destination, not the source, so packets reach the
+        # proxy still carrying the device's own tunnel address — which makes the
+        # rule exact instead of opening the port to the whole VPN.
+        printf '    sudo iptables -I INPUT 1 -s %s -p tcp --dport %s -j ACCEPT\n\n' "$devip" "$port"
+        printf '  That is %s only. Proxying another device to the same proxy needs\n' "$dev"
+        printf '  the same line again with its address — this option prints it.\n'
+    fi
     printf '  The proxy also has to BIND to %s or 0.0.0.0; on 127.0.0.1 it is\n' "$host"
     printf '  unreachable from the tunnel however the firewall is set.\n'
 }
@@ -1368,12 +1615,14 @@ do_add() {
 
     printf '\n  Its web traffic (tcp/80 and tcp/443) can be diverted to an\n'
     printf '  intercepting proxy running on another device on this VPN — Burp\n'
-    printf "  Suite with 'invisible proxying' enabled, or mitmproxy. The device\n"
-    printf '  needs no proxy settings, so apps that ignore them are caught too.\n'
+    printf '  Suite or mitmproxy. The device needs no proxy settings, so apps\n'
+    printf '  that ignore them are caught too.\n'
     if confirm "  Send '$name' web traffic through a proxy?"; then
         proxy=$(resolve_proxy "$(ask "  Proxy (device name, or ip[:port])" "")")
         [ "${proxy%%:*}" != "$ip" ] || die "a device cannot be its own proxy"
+        offer_relay
         info "proxying tcp/80 and tcp/443 to $proxy; udp/443 (QUIC) rejected"
+        proxy_hint "$proxy"
     fi
 
     wg genkey > "$KEYDIR/$name.key"
@@ -1428,9 +1677,6 @@ do_remove() {
 
     confirm "Really remove '$name' and delete its keys?" || { info "aborted"; return 0; }
 
-    # The rule set is derived from the peer list, so tear it down while this
-    # device is still in the file — otherwise its isolation rules would be
-    # orphaned in the chain — then rebuild from the trimmed one.
     apply_rules del
 
     awk -v w="$name" -v g="# gateway = $gwip" '
@@ -1472,7 +1718,7 @@ do_isolate() {
     fi
     [ "$new" != "$cur" ] || { info "unchanged"; return 0; }
 
-    apply_rules del          # built from the old marker; see do_remove
+    apply_rules del
     # Always writes the marker, so devices added before this option existed —
     # which carry none at all — get one rather than staying unmanaged.
     awk -v w="$name" -v val="$new" '
@@ -1552,7 +1798,7 @@ do_route() {
         confirm "  Go ahead?" || { info "aborted"; return 0; }
     fi
 
-    apply_rules del          # built from the old markers; see do_remove
+    apply_rules del
     # Always writes both markers, so devices added before these options existed —
     # which carry neither — get them rather than staying unmanaged.
     awk -v w="$name" -v val="$new" -v gw="$gwnew" '
@@ -1626,8 +1872,9 @@ do_proxy() {
     fi
     [ "${new%%:*}" != "$(peer_ip "$name")" ] || die "a device cannot be its own proxy"
     [ "$new" != "$cur" ] || { info "unchanged"; return 0; }
+    [ -z "$new" ] || offer_relay
 
-    apply_rules del          # built from the old marker; see do_remove
+    apply_rules del
     awk -v w="$name" -v px="$new" '
         $0 == "### BEGIN peer " w    { f=1 }
         f && /^# proxy = /           { next }
@@ -1640,7 +1887,7 @@ do_proxy() {
 
     if [ -n "$new" ]; then
         info "'$name' now proxied to $new (tcp/80, tcp/443; udp/443 rejected)"
-        info "the proxy must listen on $new and have invisible/transparent mode on"
+        proxy_hint "$new"
     else
         info "'$name' is no longer proxied"
     fi
@@ -1709,7 +1956,9 @@ do_uninstall() {
     systemctl disable -q --now "wg-quick@$WG_IF" 2>/dev/null || true
     ip link del "$WG_IF" 2>/dev/null || true
     apply_rules del
-    rm -f "$SYSCTL_FILE"
+    systemctl stop simplewire-relay 2>/dev/null || true
+    rm -f "$RELAY_UNIT" "$SYSCTL_FILE"
+    systemctl daemon-reload || true
     sysctl -q --system
     rm -rf "$WGDIR"
     info "removed $WGDIR, iptables rules and $SYSCTL_FILE"
@@ -1730,6 +1979,10 @@ do_status() {
     head1 "Status"
     systemctl is-active --quiet "wg-quick@$WG_IF" \
         && info "wg-quick@$WG_IF: active" || info "wg-quick@$WG_IF: INACTIVE"
+    if [ -f "$RELAY_UNIT" ]; then
+        systemctl is-active --quiet simplewire-relay \
+            && info "proxy relay: active" || info "proxy relay: INACTIVE (journalctl -u simplewire-relay)"
+    fi
     printf '\n'
     wg show "$WG_IF" 2>/dev/null || info "(interface is down)"
     printf '\nDevices:\n'
@@ -1788,8 +2041,16 @@ main() {
     if [ "${1-}" = --apply-rules ]; then
         is_installed || die "not installed — no $STATE"
         load_state
+        apply_rules del      # also clears what an older version left behind
         apply_rules add
         return 0
+    fi
+
+    # The relay's own process, started by the unit sync_relay writes.
+    if [ "${1-}" = --relay ]; then
+        is_installed || die "not installed — no $STATE"
+        load_state
+        run_relay
     fi
 
     # Rewrite every client .conf with the current generator. Run this after
