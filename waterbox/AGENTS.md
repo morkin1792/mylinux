@@ -507,21 +507,27 @@ the one using most. A failure to write the slice fails the boot.
 Current defaults:
 
 ```text
-MemoryHigh=60%
-MemoryMax=70%
+MemoryMax=80%
 MemorySwapMax=10% of configured host swap (converted to bytes)
 TasksMax=2048
 CPUWeight=50
 IOWeight=50
 no hard CPU quota
 OOMPolicy=continue
+OOMScoreAdjust=500
 ```
 
-`MemoryHigh` applies reclaim/pressure before the hard boundary.
 `MemoryMax` is the hard cgroup limit. At the hard limit, the kernel selects
 memory-consuming process(es) in the cgroup for OOM killing; `OOMPolicy=continue`
 tells systemd not to tear down the entire service merely because a process was
 OOM-killed. Do not print a static “OOM behavior” line in status.
+
+Do not bring back `MemoryHigh`. With little swap left, a box above it is slowed down
+until it looks frozen, and nothing is ever killed. `OOMScoreAdjust` makes the kernel
+pick box programs first when the host itself runs out, which 80% allows: host
+programs may be using more than the other 20%. Inside the box,
+`DefaultOOMPolicy=continue` for the user manager keeps one killed program from
+taking its whole tmux pane, and the agent in it, along.
 
 `TasksMax` limits processes and threads. A fork bomb at the limit may also prevent
 a new shell from being created inside the box. Recovery remains available from
@@ -532,9 +538,26 @@ CPU and I/O weights are contention priorities, not hard caps: the box may use id
 host capacity, while ordinary host work wins under contention. A dynamic
 host-memory controller was considered and rejected as unnecessary complexity.
 
+The box cannot see these limits by itself: they sit on a cgroup above its cgroup
+namespace, and the kernel's `/proc/meminfo` always describes the host. Agents that
+trusted `free` therefore overfilled the box. A companion unit (`start_meminfo`)
+writes corrected figures every second, and the box gets that file read-only over its
+`/proc/meminfo`:
+
+- `MemTotal` is the shared limit. `MemAvailable` is the smaller of what is left of it
+  and what the host has available, so other environments and the host lower it. The
+  remaining fields are the box's own use. `free` prints total minus available as
+  "used", so that column includes everybody's use.
+- The data goes one way: the writer reads only kernel files, and nothing from the box
+  reaches it. `lxcfs` was considered instead; it is a root FUSE server that answers
+  requests from the box, and it does not take the host's use into account.
+- The file is rewritten in place. Replacing it would leave the box on the old inode.
+- It is not fatal: without it the box boots and sees the host's figures, with a warning.
+- Programs that ask the kernel directly (`sysinfo(2)`) still see the host's RAM.
+
 `waterbox status` should show the useful live values with color on a terminal and
 plain output when piped: current RAM (all environments), maximum, remaining RAM,
-pressure threshold, CPU policy/weight, and current/max tasks. Without `--env` it
+this environment's own RAM, CPU policy/weight, and current/max tasks. Without `--env` it
 first lists every environment's state. Swap does not need a prominent status
 line.
 

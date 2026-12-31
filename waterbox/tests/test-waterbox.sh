@@ -572,7 +572,6 @@ awk '
     unit_property() {
         case "$1" in
             MemoryCurrent) echo 4294967296 ;;
-            MemoryHigh) echo 8589934592 ;;
             MemoryMax) echo 12884901888 ;;
             TasksCurrent) echo 64 ;;
             TasksMax) echo 2048 ;;
@@ -585,6 +584,7 @@ awk '
 ) > "$TMP/status.out"
 assert_has "$(cat "$TMP/status.out")" "4.0 GiB / 12.0 GiB max" "status RAM use/max"
 assert_has "$(cat "$TMP/status.out")" "8.0 GiB remaining" "status RAM remaining"
+assert_has "$(cat "$TMP/status.out")" "RAM (this environment): 4.0 GiB" "status shows the environment's own RAM"
 assert_has "$(cat "$TMP/status.out")" "no hard cap" "status CPU policy"
 assert_has "$(cat "$TMP/status.out")" "64 / 2048" "status task use/max"
 ok "resource status shows RAM, CPU, task use, limits, and remaining headroom"
@@ -987,9 +987,43 @@ assert_eq 2 "$(grep -c -- '--slice=waterbox.slice' "$TMP/helper.bash")" "both bo
 assert_eq 0 "$(grep -cE -- '--property=(MemoryHigh|MemoryMax|MemorySwapMax|CPUWeight|IOWeight)=' "$TMP/helper.bash" || true)" \
     "per-unit memory/CPU/IO limits would bypass the shared cap"
 slice_fn=$(awk '/^ensure_slice\(\)/,/^}/' "$TMP/helper.bash")
-for setting in MemoryHigh MemoryMax MemorySwapMax CPUWeight IOWeight; do
+for setting in MemoryMax MemorySwapMax CPUWeight IOWeight; do
     assert_has "$slice_fn" "\"$setting=" "shared slice sets $setting"
 done
+assert_eq 0 "$(grep -c 'MemoryHigh=' "$TMP/helper.bash" || true)" "no soft limit: it stalls the box instead of ending the greedy program"
+assert_eq 2 "$(grep -c -- '--property=OOMScoreAdjust=500' "$TMP/helper.bash")" "a host out of RAM ends box programs first"
+assert_has "$(awk '/^configure_dotfiles\(\)/,/^}/' "$WB")" 'DefaultOOMPolicy=continue' "an OOM kill does not take the tmux pane along"
+# The box's /proc/meminfo: the shared limit, with MemAvailable lowered by whoever is
+# using the RAM (this box, another environment, or the host), and the box's own use.
+mkdir -p "$TMP/mem/own" "$TMP/mem/all"
+awk '/^write_meminfo\(\)/,/^}/' "$TMP/helper.bash" > "$TMP/meminfo.bash"
+mem_stat() {   # <dir> <anon MiB>
+    printf '%s\n' "anon $(($2 << 20))" "file $((1024 << 20))" "kernel $((300 << 20))" "shmem $((100 << 20))" \
+        "slab_reclaimable $((200 << 20))" "slab_unreclaimable $((50 << 20))" "active_anon $(($2 << 20))" \
+        'inactive_anon 0' 'active_file 0' 'inactive_file 0' > "$TMP/mem/$1/memory.stat"
+}
+mem_case() {   # <host available MiB> <all environments' anon MiB> → "total free available anon swap" in MiB
+    printf 'MemTotal: %d kB\nMemFree: 1 kB\nMemAvailable: %d kB\nAnonPages: 9 kB\nSwapTotal: 2097152 kB\nSwapFree: 2097152 kB\nHugePages_Total: 0\n' \
+        $((32768 * 1024)) $(($1 * 1024)) > "$TMP/mem/host"
+    echo $((20480 << 20)) > "$TMP/mem/all/memory.max"
+    echo $((200 << 20)) > "$TMP/mem/all/memory.swap.max"; echo 0 > "$TMP/mem/all/memory.swap.current"
+    echo $((3000 << 20)) > "$TMP/mem/own/memory.current"
+    mem_stat own 2000; mem_stat all "$2"
+    (source "$TMP/meminfo.bash"; write_meminfo "$TMP/mem/out" "$TMP/mem/own" "$TMP/mem/all" "$TMP/mem/host" once)
+    awk '{v[$1]=$2/1024} END{print v["MemTotal:"], v["MemFree:"], v["MemAvailable:"], v["AnonPages:"], v["SwapTotal:"]}' "$TMP/mem/out"
+}
+assert_eq "20480 17480 18280 2000 200" "$(mem_case 30000 2000)" "box alone: what is left of the shared limit"
+mem_inode=$(stat -c %i "$TMP/mem/out")
+assert_eq "20480 8280 8280 2000 200" "$(mem_case 30000 12000)" "another environment's use lowers the available RAM"
+assert_eq "20480 5000 5000 2000 200" "$(mem_case 5000 2000)" "the host's use lowers the available RAM"
+assert_eq "$mem_inode" "$(stat -c %i "$TMP/mem/out")" "the mounted file is rewritten in place"
+grep -qx 'HugePages_Total: *0' "$TMP/mem/out" || fail "unknown meminfo lines are kept"
+for fn in boot_full boot_min; do
+    assert_has "$(awk "/^$fn\\(\\)/,/^}/" "$TMP/helper.bash")" $'\n    start_meminfo\n' "$fn gives the box its memory figures"
+done
+assert_has "$(awk '/^    meminfo\)/,/^        ;;$/' "$TMP/helper.bash")" '[ -z "${SUDO_UID:-}" ]' "the memory writer is not reachable through sudo"
+assert_has "$mib" 'mount_attrs |= MOUNT_ATTR_RDONLY' "the box gets its memory figures read-only"
+ok "the box sees the shared RAM limit and what the host and other environments leave of it"
 assert_eq 2 "$(grep -c '^    ensure_slice \\$' "$TMP/helper.bash")" "both boot paths fail closed without the slice"
 assert_has "$(sed -n '1,/^verb=/p' "$TMP/helper.bash")" 'if [ "${1:-}" = --env ]; then' "helper takes --env first"
 assert_has "$(grep -A4 'cat <<EOF' "$WB" | head -0; grep -F 'declare -f _valid_env_id _env_ids_apply _env_dir_for' "$WB")" \

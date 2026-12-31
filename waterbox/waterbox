@@ -4,7 +4,7 @@
 
 set -e
 
-WATERBOX_VERSION="1.25"
+WATERBOX_VERSION="1.26"
 
 # Absolute path to this script, recorded so the shell-completion snippet can fall
 # back to it when 'waterbox' isn't on $PATH (e.g. run by ./waterbox, or moved).
@@ -275,8 +275,9 @@ WATERBOX_UNSAFE_HOST_ROOT=0
 # Runtime resource guardrails. The box may use idle host capacity, but it must not
 # be able to OOM/fork-bomb the host. CPU/IO weights preserve burst performance while
 # making host work win under contention; memory/tasks are hard ceilings.
-WATERBOX_MEMORY_HIGH="60%"
-WATERBOX_MEMORY_MAX="70%"
+# There is deliberately no MemoryHigh: with little swap left it stalls the whole box
+# instead of ending the program that uses too much.
+WATERBOX_MEMORY_MAX="80%"
 # Kept as a percentage in Waterbox, then converted to bytes before systemd-run.
 # systemd 249 accepts percentage RAM limits but only an absolute MemorySwapMax.
 WATERBOX_SWAP_MAX_PERCENT="10"
@@ -788,7 +789,8 @@ Sessions belong to the environment they were created in.
 
 Every box command takes ${C_CMD}--env <name>${C_OFF}. Without it Waterbox uses the only
 environment, else the only running one, else asks (or fails when not on a terminal).
-All running environments share one memory budget (the limits 'status' shows).
+All running environments share one memory budget (the limits 'status' shows). Inside a
+box, 'free' shows that budget and what is really left of it.
 EOF
 }
 help_share() {
@@ -1293,6 +1295,13 @@ configure_dotfiles() {
         "# Managed by Waterbox; rewritten on config refresh." \
         "d /var/tmp/claude 0700 $USER_NAME $USER_NAME 7d" \
         | wb_tee "$JAIL_ROOT/etc/tmpfiles.d/waterbox-claude-tmp.conf"
+    # At the memory limit the kernel ends one program. By default systemd would then
+    # stop everything else in the same scope: the whole tmux pane, agent included.
+    _guard_jail_path "$JAIL_ROOT/etc/systemd/user.conf.d"
+    sudo mkdir -p "$JAIL_ROOT/etc/systemd/user.conf.d"
+    printf '%s\n' "# Managed by Waterbox; rewritten on config refresh." \
+        "[Manager]" "DefaultOOMPolicy=continue" \
+        | wb_tee "$JAIL_ROOT/etc/systemd/user.conf.d/waterbox-oom.conf"
     configure_audio_units
     configure_box_x11
     wb_tee "$JAIL_ROOT/home/$USER_NAME/.zshrc" <<'EOF'
@@ -4248,7 +4257,6 @@ NET_CIDR="$NET_CIDR"
 BOX_X11_DISPLAY="$BOX_X11_DISPLAY"
 ALLOW_CONTAINER_TO_HOST_PORTS="$ALLOW_CONTAINER_TO_HOST_PORTS"
 CONTAINER_WORKSPACE="$CONTAINER_WORKSPACE"
-WATERBOX_MEMORY_HIGH="$WATERBOX_MEMORY_HIGH"
 WATERBOX_MEMORY_MAX="$WATERBOX_MEMORY_MAX"
 WATERBOX_SWAP_MAX_PERCENT="$WATERBOX_SWAP_MAX_PERCENT"
 WATERBOX_TASKS_MAX="$WATERBOX_TASKS_MAX"
@@ -4408,7 +4416,7 @@ run_in_approved_box() {
         nsenter --target "$leader" --all --setuid 0 --setgid 0 "$@"
 }
 
-# systemd 249 (Ubuntu 22.04/Mint 21 era) accepts percentage MemoryHigh/Max
+# systemd 249 (Ubuntu 22.04/Mint 21 era) accepts percentage MemoryMax
 # values, but MemorySwapMax still requires bytes. Convert our policy percentage
 # against actual configured swap so the same helper command works everywhere.
 swap_limit_bytes() {
@@ -4439,7 +4447,7 @@ slice_property() {
 }
 
 # Every environment runs in this slice, so the limits below cap all running
-# environments together: two boxes cannot each take 70% of RAM. A runtime unit file
+# environments together: two boxes cannot each take 80% of RAM. A runtime unit file
 # (rewritten only when its body changes) also loads on systemd 249.
 ensure_slice() {
     local unit=/run/systemd/system/waterbox.slice body
@@ -4447,7 +4455,6 @@ ensure_slice() {
         "# Managed by Waterbox: every environment shares these limits." \
         "[Unit]" "Description=Waterbox environments" "" \
         "[Slice]" \
-        "MemoryHigh=$WATERBOX_MEMORY_HIGH" \
         "MemoryMax=$WATERBOX_MEMORY_MAX" \
         "MemorySwapMax=$(swap_limit_bytes)" \
         "CPUWeight=$WATERBOX_CPU_WEIGHT" \
@@ -4459,7 +4466,7 @@ ensure_slice() {
 }
 
 resource_status() {
-    local use_color="${1:-0}" current high maximum remaining tasks tasks_max
+    local use_color="${1:-0}" current own maximum remaining tasks tasks_max
     local weight quota quota_pct ram_color task_color usage_pct
     local c_head="" c_label="" c_good="" c_warn="" c_bad="" c_dim="" c_off=""
     if [ "$use_color" = 1 ]; then
@@ -4474,7 +4481,7 @@ resource_status() {
     # Memory and CPU limits belong to the slice every environment shares; tasks
     # are counted per environment.
     current=$(slice_property MemoryCurrent)
-    high=$(slice_property MemoryHigh)
+    own=$(unit_property MemoryCurrent)
     maximum=$(slice_property MemoryMax)
     tasks=$(unit_property TasksCurrent)
     tasks_max=$(unit_property TasksMax)
@@ -4482,20 +4489,21 @@ resource_status() {
     quota=$(slice_property CPUQuotaPerSecUSec)
 
     printf '%sResource limits:%s\n' "$c_head" "$c_off"
-    if _valid_id "$current" && _valid_id "$high" && _valid_id "$maximum"; then
+    if _valid_id "$current" && _valid_id "$maximum"; then
         remaining=$((maximum - current))
         [ "$remaining" -ge 0 ] || remaining=0
-        if [ "$current" -ge "$high" ]; then
+        if [ $((current * 10)) -ge $((maximum * 9)) ]; then
             ram_color="$c_bad"
-        elif [ $((current * 10)) -ge $((high * 8)) ]; then
+        elif [ $((current * 10)) -ge $((maximum * 7)) ]; then
             ram_color="$c_warn"
         else
             ram_color="$c_good"
         fi
-        printf '  %sRAM (all environments):%s %s%s%s / %s max %s(%s remaining; pressure at %s)%s\n' \
+        printf '  %sRAM (all environments):%s %s%s%s / %s max %s(%s remaining)%s\n' \
             "$c_label" "$c_off" "$ram_color" "$(human_bytes "$current")" "$c_off" \
-            "$(human_bytes "$maximum")" "$c_dim" "$(human_bytes "$remaining")" \
-            "$(human_bytes "$high")" "$c_off"
+            "$(human_bytes "$maximum")" "$c_dim" "$(human_bytes "$remaining")" "$c_off"
+        ! _valid_id "$own" || printf '  %sRAM (this environment):%s %s\n' \
+            "$c_label" "$c_off" "$(human_bytes "$own")"
     else
         printf '  %sRAM:%s %saccounting unavailable%s\n' \
             "$c_label" "$c_off" "$c_bad" "$c_off"
@@ -4570,6 +4578,7 @@ allowed_gui = {
 }
 if not (target.startswith(workspace + "/")
         or target in allowed_gui
+        or target == "/proc/meminfo"
         or target.startswith("/tmp/.X11-unix/X")):
     raise SystemExit("idmap mount: target is outside Waterbox mount locations")
 # A signal must not raise inside the chroot (see the guard at the end).
@@ -4627,6 +4636,7 @@ OPEN_TREE_CLOEXEC = os.O_CLOEXEC
 MOVE_MOUNT_F_EMPTY_PATH = 0x00000004
 MOVE_MOUNT_T_EMPTY_PATH = 0x00000040
 MOUNT_ATTR_IDMAP = 0x00100000
+MOUNT_ATTR_RDONLY = 0x00000001
 MOUNT_ATTR_NOSUID = 0x00000002
 MOUNT_ATTR_NODEV = 0x00000004
 CLONE_NEWNS = 0x00020000
@@ -4730,6 +4740,8 @@ try:
 
     userns_fd = 0
     mount_attrs = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV
+    if target == "/proc/meminfo":
+        mount_attrs |= MOUNT_ATTR_RDONLY
     if map_ids:
         # Match systemd's owner-to-target-owner map: the source inode owner is
         # mapped to the kernel-level IDs corresponding to uid/gid 1000 in the
@@ -4796,6 +4808,118 @@ except BaseException as e:
 finally:
     os._exit(code)
 PY
+}
+
+# --- The box's /proc/meminfo ----------------------------------------------------
+# The kernel shows the host's numbers in every container, and the memory limit sits
+# above the box's cgroup namespace, so a program in the box can see neither what it
+# may use nor what is left. A companion unit writes a corrected copy every second and
+# the box gets that file read-only over its /proc/meminfo. Data flows one way: the
+# writer reads only kernel files and never anything the box can write or request.
+#   MemTotal      the limit all environments share
+#   MemAvailable  the smaller of what is left of that limit and what the host has left,
+#                 so the host's and the other environments' use lowers it
+#   the rest      this box's own use, where its cgroup counts it
+MEMINFO_ROOT="/run/waterbox-meminfo"
+write_meminfo() {   # <output> <box cgroup dir> <slice cgroup dir> <host meminfo> loop|once
+    python3 -I - "$@" <<'MEMINFO'
+import os, sys, time
+
+out, box, shared, host_file, mode = sys.argv[1:]
+
+def text(path):
+    with open(path, encoding="ascii") as f:
+        return f.read()
+
+def limit(path, default):
+    v = text(path).strip()
+    return default if v == "max" else min(int(v), default)
+
+def stat(cg):
+    return {k: int(v) for k, v in (l.split() for l in text(f"{cg}/memory.stat").splitlines())}
+
+def kernel_fixed(s):
+    # "kernel" exists since Linux 5.18.
+    if "kernel" in s:
+        return s["kernel"] - s.get("slab_reclaimable", 0)
+    return sum(s.get(k, 0) for k in ("slab_unreclaimable", "kernel_stack", "pagetables", "percpu"))
+
+def render():
+    lines = [l.split() for l in text(host_file).splitlines()]
+    host = {l[0]: int(l[1]) * 1024 for l in lines if len(l) == 3}
+    own, both = stat(box), stat(shared)
+    total = limit(f"{shared}/memory.max", host["MemTotal:"])
+    left = total - both["anon"] - both["shmem"] - kernel_fixed(both)
+    available = max(0, min(left, host["MemAvailable:"]))
+    swap = limit(f"{shared}/memory.swap.max", host["SwapTotal:"]) if host["SwapTotal:"] else 0
+    swap_left = swap - int(text(f"{shared}/memory.swap.current")) if swap else 0
+    new = {
+        "MemTotal": total,
+        # Never more than MemAvailable: free RAM the box cannot get is not free.
+        "MemFree": max(0, min(total - int(text(f"{box}/memory.current")), available)),
+        "MemAvailable": available,
+        "Buffers": 0,
+        "SwapCached": own.get("swapcached", 0),
+        "SwapTotal": swap,
+        "SwapFree": max(0, min(swap_left, host["SwapFree:"])),
+        "Active": own["active_anon"] + own["active_file"],
+        "Inactive": own["inactive_anon"] + own["inactive_file"],
+        "KReclaimable": own["slab_reclaimable"],
+    }
+    for field, key in (
+        ("Cached", "file"), ("Active(anon)", "active_anon"), ("Inactive(anon)", "inactive_anon"),
+        ("Active(file)", "active_file"), ("Inactive(file)", "inactive_file"),
+        ("Unevictable", "unevictable"), ("Dirty", "file_dirty"), ("Writeback", "file_writeback"),
+        ("AnonPages", "anon"), ("Mapped", "file_mapped"), ("Shmem", "shmem"), ("Slab", "slab"),
+        ("SReclaimable", "slab_reclaimable"), ("SUnreclaim", "slab_unreclaimable"),
+        ("KernelStack", "kernel_stack"), ("PageTables", "pagetables"),
+    ):
+        if key in own:
+            new[field] = own[key]
+    result = []
+    for l in lines:
+        name = l[0].rstrip(":")
+        if name in new:
+            l = [l[0], str(new[name] // 1024), "kB"]
+        result.append(f"{l[0]:<15} {l[1]:>8}" + (f" {l[2]}" if len(l) == 3 else ""))
+    return ("\n".join(result) + "\n").encode()
+
+# Rewritten in place: the box's mount is of this inode, so it must never be replaced.
+fd = os.open(out, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+os.fchmod(fd, 0o644)
+while True:
+    data = render()
+    os.pwrite(fd, data, 0)
+    os.ftruncate(fd, len(data))
+    if mode == "once":
+        break
+    time.sleep(1)
+MEMINFO
+}
+meminfo_run() {   # loop|once
+    local cg
+    cg=$(unit_property ControlGroup)
+    case "$cg" in /waterbox.slice/?*) ;; *) echo "helper: the box's cgroup is unknown" >&2; return 3 ;; esac
+    write_meminfo "$MEMINFO_ROOT/$wb_uid-$wb_env" "/sys/fs/cgroup$cg" /sys/fs/cgroup/waterbox.slice \
+        /proc/meminfo "$1"
+}
+# Not fatal: without it the box works, but its programs see the host's RAM. The first
+# write is a separate run, so a host where it fails never gets the mount.
+start_meminfo() {
+    systemctl stop "$MACHINE_NAME-meminfo.service" >/dev/null 2>&1 || true
+    if install -d -m 0755 -o root -g root "$MEMINFO_ROOT" \
+        && meminfo_run once \
+        && systemd-run --unit="$MACHINE_NAME-meminfo" --collect --quiet \
+            --description="Waterbox memory figures ($MACHINE_NAME)" \
+            --property=BindsTo="$MACHINE_NAME.service" --property=After="$MACHINE_NAME.service" \
+            --property=Restart=always --property=RestartSec=1 --property=StartLimitIntervalSec=0 \
+            --property=TimeoutStopSec=5 \
+            "$0" --env "$wb_env" meminfo --user "$wb_uid" \
+        && mount_into_box "$MEMINFO_ROOT/$wb_uid-$wb_env" /proc/meminfo; then
+        return 0
+    fi
+    systemctl stop "$MACHINE_NAME-meminfo.service" >/dev/null 2>&1 || true
+    echo "helper: could not give the box its own memory figures; 'free' inside it shows the whole computer's RAM" >&2
 }
 
 # Probe --restrict-address-families once and cache the result. Older Debian-family
@@ -4894,6 +5018,7 @@ boot_min() {
         --slice=waterbox.slice \
         --property=TasksMax="$WATERBOX_TASKS_MAX" \
         --property=OOMPolicy=continue \
+        --property=OOMScoreAdjust=500 \
         --property=DevicePolicy=closed \
         --property=DeviceAllow="/dev/net/tun rwm" \
         --property=DeviceAllow="char-pts rw" \
@@ -4905,6 +5030,7 @@ boot_min() {
             "${raf[@]}" \
         >/dev/null 2>&1
     running || { echo "helper: boot failed"; exit 3; }
+    start_meminfo
     if ! net_up; then
         echo "helper: could not configure Waterbox networking; stopping the box" >&2
         power_off || true
@@ -5591,6 +5717,7 @@ power_off() {
     net_down
     devguard_clear || true
     stop_audio_bridge || true
+    rm -f "$MEMINFO_ROOT/$wb_uid-$wb_env"
 }
 
 # --- Full interactive boot (shares + GUI + GPU), all validated helper-side ------
@@ -5876,6 +6003,7 @@ boot_full() {
         --slice=waterbox.slice \
         --property=TasksMax="$WATERBOX_TASKS_MAX" \
         --property=OOMPolicy=continue \
+        --property=OOMScoreAdjust=500 \
         "${unit_mode[@]}" \
         "${props[@]}" \
         systemd-nspawn --boot --quiet --keep-unit --notify-ready=yes \
@@ -5886,6 +6014,7 @@ boot_full() {
             "${gpu[@]}" \
             "${pad_dev[@]}"
     running || { echo "helper: boot failed"; exit 3; }
+    start_meminfo
     if ! mount_collected_shares; then
         echo "helper: a configured share could not be mounted securely; stopping the box" >&2
         power_off || true
@@ -6749,6 +6878,11 @@ case "$verb" in
             esac
         done < <(udevadm monitor --udev --property)
         exit 1      # the monitor ended: Restart=always brings the guard back
+        ;;
+    meminfo)
+        # Runs as the box's companion unit (start_meminfo), never through sudo.
+        [ -z "${SUDO_UID:-}" ] || { echo "helper: meminfo runs only as the box's memory unit" >&2; exit 2; }
+        meminfo_run loop
         ;;
     *) echo "helper: unknown verb '$verb'"; exit 2 ;;
 esac

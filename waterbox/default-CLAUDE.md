@@ -16,11 +16,12 @@ Put large files in the scratchpad or /var/tmp, not in /tmp: on many computers /t
 # Memory and disk
 
 A computer can freeze when its RAM runs out, and other sessions may be using it too.
-Before heavy work (builds, large test runs, emulators, virtual machines, many browsers or agents at once), check how much RAM is available and how much disk is free, for example with `free -h` and `df -h`. A full swap is a warning sign too.
+Before heavy work (builds, large test runs, emulators, virtual machines, many browsers or agents at once), check how much RAM is available and how much disk is free, with `free -h` and `df -h`. Go by the `available` column. A full swap is a warning sign too.
+Inside a waterbox, `free` shows what the box may use, and `available` also drops when the computer itself or other boxes use more.
 With less than about 25% of the RAM available, split the work into parts, run them one at a time, and use fewer workers.
 With less than about 10% available, wait for a better moment and check again now and then; meanwhile do the light parts. If it stays low, go on with the smallest parts, one at a time, each with a memory limit.
 Do not stop to ask the user because of low RAM: adapt, finish the work, and mention at the end if it was slower or if something could not be run.
-Give a program that may use much memory a limit, so that it ends instead of the computer freezing. On Linux with systemd: `systemd-run --user --scope -p MemoryMax=25% -p MemorySwapMax=0 <command>`. Choose a limit below what is available.
+Give a program that may use much memory a limit, so that it ends instead of the computer freezing. On Linux with systemd: `systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0 <command>`. Choose a limit below what is left, in G and not in %: a percentage counts the whole computer's RAM, also inside a waterbox.
 With less than about 10% of the disk free, avoid large downloads and build outputs where possible, and remove your own temporary files as you go.
 Do not end programs of other sessions to make room.
 
