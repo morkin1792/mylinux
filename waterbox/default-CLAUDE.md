@@ -6,10 +6,11 @@ This applies when writing a new README and when updating one after a change.
 
 # Leftovers
 
-When a piece of work is done, look for what it left behind: temporary files, build outputs, caches, test programs, downloads, and programs still running in the background.
-If there is anything worth removing, say what it is and how big, and offer to remove it. Do not remove it before the user says yes, except your own temporary files that were only needed for a step in between.
-Only offer what this session made. Other sessions may run on the same computer, so do not touch their files; at most mention them if they are large.
-Never offer keys, logins, databases or anything that cannot be made again without saying so clearly.
+Leave the house as clean as you found it. When a piece of work is done, delete the trash it left behind, without asking: temporary files, build outputs, caches, test programs, downloads, and programs still running in the background.
+Trash is what this session made, the user did not ask for, and nobody will need again. Say in one short line what you removed.
+Keep what the user asked for or will still use, such as the program they wanted built.
+Ask first only when you are not sure that it is trash, or when it cannot be made again: keys, logins, databases, the user's own data.
+Only clean up what this session made. Other sessions may run on the same computer, so do not touch their files or programs; at most mention them if they are large.
 Put large files in the scratchpad or /var/tmp, not in /tmp: on many computers /tmp is small and takes up RAM.
 
 # Memory and disk
