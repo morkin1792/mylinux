@@ -4,7 +4,7 @@
 
 set -e
 
-WATERBOX_VERSION="1.26"
+WATERBOX_VERSION="1.27"
 
 # Absolute path to this script, recorded so the shell-completion snippet can fall
 # back to it when 'waterbox' isn't on $PATH (e.g. run by ./waterbox, or moved).
@@ -589,7 +589,8 @@ ${C_HEAD}Box${C_OFF}
   ${C_CMD}start --here${C_OFF}                Name the session after the current directory and open
                               it inside, sharing that directory into the box first.
   ${C_CMD}stop${C_OFF}                        Power the box off.
-  ${C_CMD}restart${C_OFF} [GUI/GPU options]   stop + start (e.g. for display / GPU changes).
+  ${C_CMD}restart${C_OFF} [GUI/GPU options]   stop + start (e.g. for display / GPU changes);
+                          offers to restore the live sessions.
   ${C_CMD}status${C_OFF}                      Show if the box is running and its resource limits.
   ${C_CMD}reset${C_OFF}                       Wipe the rootfs and rebuild.
   ${C_CMD}autostart${C_OFF} [on|off|status]   Boot the box with the host. Sessions and agent chats
@@ -709,7 +710,8 @@ host crash or reboot), its next boot recreates the tmux sessions, windows, panes
 their directories, and reopens the Claude Code or Codex chat that ran in each pane
 (or restarts 'claude remote-control' / 'claude rc' when that was running there).
 A chat that was mid-task continues on its own: the agent gets one prompt telling it
-to check the interrupted work, then carries on. After a clean stop nothing is restored.
+to check the interrupted work, then carries on. '${C_CMD}waterbox restart${C_OFF}' asks whether to restore
+the live sessions the same way (Enter = yes). After any other clean stop nothing is restored.
 
 ${C_HEAD}Autostart${C_OFF} ${C_DIM}(off by default)${C_OFF}
 Boots the box together with the host, so the restore happens with nobody there,
@@ -1387,11 +1389,11 @@ if [[ -o interactive && -n "$TMUX" ]]; then
     unset _wb_sid _wb_mark
 fi
 
-# Session restore (/usr/local/bin/waterbox-resume). After an unexpected shutdown the
-# box recreates its tmux panes and hands each one the chat that ran there through
-# WB_RESUME_*. Reopen it as this shell's first command, so quitting the agent leaves
-# an ordinary shell. A chat that was mid-turn gets one fixed prompt telling the agent
-# to check its interrupted work before carrying on.
+# Session restore (/usr/local/bin/waterbox-resume). After an unexpected shutdown, or a
+# restart that keeps its sessions, the box recreates its tmux panes and hands each one
+# the chat that ran there through WB_RESUME_*. Reopen it as this shell's first command,
+# so quitting the agent leaves an ordinary shell. A chat that was mid-turn gets one
+# fixed prompt telling the agent to check its interrupted work before carrying on.
 if [[ -o interactive && -n "$WB_RESUME_AGENT" ]]; then
     () {
         local agent="$WB_RESUME_AGENT" id="$WB_RESUME_ID" dir="$WB_RESUME_DIR" busy="$WB_RESUME_BUSY"
@@ -1413,14 +1415,14 @@ if [[ -o interactive && -n "$WB_RESUME_AGENT" ]]; then
         fi
         print -rs -- ${(q)cmd}   # in history, for a manual re-run
         if [[ -n "$run" ]]; then
-            print -r -- "waterbox: restarting Remote Control, which ran here before the unexpected shutdown."
+            print -r -- "waterbox: restarting Remote Control, which ran here before the box went down."
             waterbox-resume wait-net claude
         elif [[ "$busy" == 1 ]]; then
-            print -r -- "waterbox: this chat was mid-task when the box went down unexpectedly; continuing it."
+            print -r -- "waterbox: this chat was mid-task when the box went down; continuing it."
             waterbox-resume wait-net "$agent"
-            cmd+=("The machine running this session went down unexpectedly (power loss, crash or reboot) while you were working. Your last step may have been cut off, and any background processes you started are gone. Check the current state first (partially written files, half-finished commands, stale locks such as .git/index.lock), then continue the task.")
+            cmd+=("The machine running this session went down (restart, power loss or crash) while you were working. Your last step may have been cut off, and any background processes you started are gone. Check the current state first (partially written files, half-finished commands, stale locks such as .git/index.lock), then continue the task.")
         else
-            print -r -- "waterbox: reopening the chat that was open here before the unexpected shutdown."
+            print -r -- "waterbox: reopening the chat that was open here before the box went down."
         fi
         "${cmd[@]}"
     }
@@ -2818,7 +2820,7 @@ _print_session_impact() {
     for s in "${sessions[@]}"; do
         cnt=$(_schedules_for_session "$s" | grep -c . || true)   # grep -c prints 0, exits 1
         [ "${cnt:-0}" -gt 0 ] \
-            && echo "  - $s   ($cnt scheduled command(s) will be removed)" \
+            && echo "  - $s   ($cnt scheduled command(s))" \
             || echo "  - $s"
     done
     return 0
@@ -2831,6 +2833,23 @@ _confirm_kill_sessions() {
     printf 'This will %s the live session(s) above and remove their scheduled commands.\nProceed? [y/N] ' "$what" > /dev/tty
     IFS= read -r ans < /dev/tty || return 1
     [[ "$ans" == [Yy]* ]]
+}
+
+# Ask whether a restart brings the live sessions back (Enter = yes) and set
+# WB_RESTORE. Returns 1 to cancel. No sessions → nothing to ask or restore.
+_ask_restore_sessions() {
+    local ans
+    WB_RESTORE=0
+    _print_session_impact > /dev/tty 2>&1 || return 0
+    printf 'The restart ends the live session(s) above. Restoring brings back their windows,\nagent chats and scheduled commands; other running programs are not restored.\n' > /dev/tty
+    while :; do
+        printf 'Restore them after the restart? (Ctrl-C cancels the restart) [Y/n] ' > /dev/tty
+        IFS= read -r ans < /dev/tty || return 1
+        case "$ans" in
+            ''|[Yy]|[Yy][Ee][Ss]) WB_RESTORE=1; return 0 ;;
+            [Nn]|[Nn][Oo]) return 0 ;;
+        esac
+    done
 }
 
 # The suggested default name for a brand-new session: the basename of the
@@ -3936,7 +3955,7 @@ restart_sandbox() {
         ensure_helper
         _require_running_mode_match
     fi
-    stop_sandbox
+    stop_sandbox restart
     [ "$WB_CANCELLED" = 1 ] && { log_info "Restart cancelled."; return 0; }
     # The start half must come back in the same environment the stop took down.
     CLI_ENV_NAME="$(_env_label)"
@@ -3947,19 +3966,23 @@ restart_sandbox() {
 # Sets WB_CANCELLED=1 (and skips the poweroff) if the user declines the prompt that
 # warns which live sessions + scheduled commands the stop would take down (req 10).
 WB_CANCELLED=0
-stop_sandbox() {
-    WB_CANCELLED=0
+stop_sandbox() {   # [restart]: offer to restore the sessions at the next boot
+    WB_CANCELLED=0; WB_RESTORE=0
+    local down=(down)
     if is_running; then
-        if ! _confirm_kill_sessions "stop"; then
+        if [ "${1:-}" = restart ]; then
+            _ask_restore_sessions || { WB_CANCELLED=1; return 0; }
+            [ "$WB_RESTORE" = 0 ] || down+=(--restore)
+        elif ! _confirm_kill_sessions "stop"; then
             log_info "Stop cancelled."; WB_CANCELLED=1; return 0
         fi
         log_info "Powering off environment '$(_env_label)'..."
-        run_priv down \
+        run_priv "${down[@]}" \
             || log_error "Sandbox did not stop cleanly. It is still running; inspect: journalctl -u $MACHINE_NAME -e"
         # Do this after the verified stop. Besides avoiding writes against a live
         # rootfs, it also cleans schedules from a legacy pre-userns box without ever
-        # entering that unsafe namespace as host root.
-        _remove_all_schedules \
+        # entering that unsafe namespace as host root. Restored sessions keep theirs.
+        [ "$WB_RESTORE" = 1 ] || _remove_all_schedules \
             || log_warn "The box stopped, but one or more stale scheduled commands could not be removed."
     else
         log_info "Environment '$(_env_label)' is not running."
@@ -6054,18 +6077,20 @@ boot_full() {
 }
 
 # After a cold boot, classify the previous one. A marker left behind means it never
-# reached a verified `down` (power cut, host reboot, crash), so the box rebuilds its
+# reached a verified `down` (power cut, host reboot, crash), or that `down --restore`
+# (a restart whose sessions the user keeps) left it there, so the box rebuilds its
 # tmux sessions and reopens their chats; otherwise it drops the stale records. Then
 # mark THIS boot live. Never fatal: the box is already up and usable either way.
 # Deliberately not called by boot_min, so an unattended wake-claude boot neither
 # consumes a pending restore nor clears the marker.
 resume_after_boot() {
-    local mark="$RESUME_MARK" mode=discard
+    local mark="$RESUME_MARK" mode=discard why="The box did not shut down cleanly last time: restoring"
     [ -e "$mark" ] && mode=restore
+    [ "$(cat "$mark" 2>/dev/null)" != restart ] || why="Restoring"
     install -d -m 0755 -o root -g root "$RESUME_MARK_DIR" && : > "$mark" \
         || echo "helper: could not mark the box as running; an unexpected shutdown will not restore its sessions" >&2
     if [ "$mode" = restore ]; then
-        echo "The box did not shut down cleanly last time: restoring its tmux sessions and reopening their agent chats (chats that were mid-task continue on their own)."
+        echo "$why its tmux sessions and reopening their agent chats (chats that were mid-task continue on their own)."
     fi
     # Talks to the box's own systemd over machined; executes nothing from the rootfs
     # on the host. Bounded because the box controls how long its unit takes.
@@ -6506,9 +6531,21 @@ _reschedule_on_limit() {
 case "$verb" in
     up)    boot_min ;;
     down)
+        case "${1:-}" in ''|--restore) ;; *) echo "helper: unknown down option '$1'" >&2; exit 2 ;; esac
+        if [ "${1:-}" = --restore ] && running; then
+            # The layout is saved every 30 s; catch what changed since. Not fatal.
+            timeout --signal=TERM --kill-after=5s 20s \
+                systemctl -M "$MACHINE_NAME" start waterbox-resume-snapshot.service >/dev/null 2>&1 || true
+        fi
         power_off
-        # Only a verified stop is a clean shutdown; the next boot starts fresh.
-        rm -f "$RESUME_MARK"
+        if [ "${1:-}" = --restore ]; then
+            # A restart that keeps its sessions: the next boot restores them.
+            install -d -m 0755 -o root -g root "$RESUME_MARK_DIR" && echo restart > "$RESUME_MARK" \
+                || echo "helper: could not record that the sessions must come back; the next boot may not restore them" >&2
+        else
+            # Only a verified stop is a clean shutdown; the next boot starts fresh.
+            rm -f "$RESUME_MARK"
+        fi
         ;;
     state) running && echo running || echo stopped ;;
     security-state)
@@ -7585,8 +7622,11 @@ case "$kind" in
     cleanup-session)
         # Remove schedule-commands that targeted a now-closed session (req 14).
         # Fired from the tmux 'session-closed' hook; needs root for the units.
+        # Not when the box itself is going down: a clean stop removes them all from
+        # the host, and after any other shutdown the session comes back.
         name="$1"
         [ -n "$name" ] || exit 0
+        [ "$(systemctl is-system-running 2>/dev/null)" != stopping ] || exit 0
         removed=0
         for f in /etc/systemd/system/waterbox-schd-com-*.timer; do
             [ -e "$f" ] || continue

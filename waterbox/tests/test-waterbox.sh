@@ -777,12 +777,77 @@ ok "session rename reports schedule retargeting failures truthfully"
 # Session restore. The host side only classifies the shutdown: a root-owned marker
 # outside the rootfs, set by a successful COLD boot and cleared by a verified stop.
 # Unattended paths never boot unsafely, and a wake boot never consumes a restore.
-assert_has "$(grep -A3 '^    down)' "$TMP/helper.bash")" 'rm -f "$RESUME_MARK"' \
-    "verified stop clears the unclean-shutdown marker"
+# The real verb: a verified stop clears the marker, --restore leaves it as "restart",
+# and a failed stop changes nothing. The next boot restores only when it is there.
+{ echo 'set -e; case "$verb" in'; awk '/^    down\)/,/^        ;;$/' "$TMP/helper.bash"; echo esac; } > "$TMP/down.bash"
+awk '/^resume_after_boot\(\)/,/^}/' "$TMP/helper.bash" > "$TMP/resume-boot.bash"
+run_down() {   # <power_off status> [option] → calls made; marker state in $TMP/marks/live
+    (
+        verb=down MACHINE_NAME=waterbox RESUME_MARK_DIR="$TMP/marks" RESUME_MARK="$TMP/marks/live" rc=$1; shift
+        running() { return 0; }
+        power_off() { echo power_off; return "$rc"; }
+        timeout() { echo "$*" | grep -o 'start waterbox-resume.*' >&3; }   # the verb silences it
+        install() { mkdir -p "$TMP/marks"; }
+        source "$TMP/down.bash"
+    ) 3>&1
+}
+boot_mode() {
+    (
+        MACHINE_NAME=waterbox RESUME_MARK_DIR="$TMP/marks" RESUME_MARK="$TMP/marks/live"
+        timeout() { echo "$*" >&3; }
+        install() { mkdir -p "$TMP/marks"; }
+        source "$TMP/resume-boot.bash"
+        resume_after_boot
+    ) 3>&1
+}
+mkdir -p "$TMP/marks"; : > "$TMP/marks/live"
+assert_eq "power_off" "$(run_down 0)" "a plain stop saves nothing"
+[[ ! -e "$TMP/marks/live" ]] || fail "verified stop clears the unclean-shutdown marker"
+assert_has "$(boot_mode)" 'waterbox-resume@discard.service' "a boot after a clean stop restores nothing"
+assert_has "$(boot_mode)" 'did not shut down cleanly' "a boot after a crash says so"
+assert_eq $'start waterbox-resume-snapshot.service\npower_off' "$(run_down 0 --restore)" "the layout is saved before the box goes down"
+assert_eq restart "$(cat "$TMP/marks/live")" "a restart leaves its marker"
+boot_out=$(boot_mode)
+assert_has "$boot_out" 'waterbox-resume@restore.service' "the boot after such a restart restores"
+assert_eq 0 "$(grep -c 'cleanly' <<< "$boot_out" || true)" "a restart is not reported as an unclean shutdown"
+assert_eq "" "$(cat "$TMP/marks/live")" "the boot marks itself live again"
+# Not after "!" or "||": bash would ignore the verb's own set -e there.
+set +e; run_down 1 >/dev/null; down_rc=$?; set -e
+[[ "$down_rc" -ne 0 ]] || fail "a failed stop must fail the verb"
+[[ -e "$TMP/marks/live" ]] || fail "a failed stop must keep the marker"
+! run_down 0 --bogus >/dev/null 2>&1 || fail "down accepted an unknown option"
+# The question: Enter means yes, no tty cancels, and no sessions means no question.
+{ awk '/^_ask_restore_sessions\(\)/,/^}/; /^stop_sandbox\(\)/,/^}/' "$WB" \
+    | sed "s#> /dev/tty#>> $TMP/tty.out#; s#< /dev/tty#< $TMP/tty.in#"; } > "$TMP/restart-ask.bash"
+restart_case() {   # <answer|EOF> [sessions=1] [mode=restart]
+    (
+        : > "$TMP/tty.out"
+        if [[ "$1" == EOF ]]; then : > "$TMP/tty.in"; else printf '%s\n' "$1" > "$TMP/tty.in"; fi
+        source "$TMP/restart-ask.bash"
+        is_running() { return 0; }
+        _print_session_impact() { [[ "$sessions" == 1 ]]; }
+        _confirm_kill_sessions() { echo confirm; }
+        _env_label() { echo main; }
+        log_info() { :; }; log_success() { :; }; log_warn() { :; }; log_error() { exit 1; }
+        run_priv() { echo "$*"; }
+        _remove_all_schedules() { echo unschedule; }
+        sessions=${2:-1}
+        stop_sandbox "${3-restart}"
+        [[ "$WB_CANCELLED" != 1 ]] || echo cancelled
+    ) | paste -sd' '
+}
+assert_eq "down --restore" "$(restart_case '')" "restart: Enter restores and keeps the scheduled commands"
+assert_has "$(cat "$TMP/tty.out")" '[Y/n]' "restart shows that yes is the default"
+assert_eq "down --restore" "$(restart_case y)" "restart: yes restores"
+assert_eq "down unschedule" "$(restart_case n)" "restart: no starts fresh"
+assert_eq "cancelled" "$(restart_case EOF)" "restart without an answer leaves the box alone"
+assert_eq "down unschedule" "$(restart_case EOF 0)" "restart without sessions asks nothing"
+assert_eq "confirm down unschedule" "$(restart_case EOF 1 '')" "a plain stop still confirms and never restores"
+assert_has "$(awk '/^restart_sandbox\(\)/,/^}/' "$WB")" 'stop_sandbox restart' "restart offers the restore"
+assert_has "$(awk '/^    cleanup-session\)/,/^        ;;$/' "$WB")" '!= stopping ] || exit 0' \
+    "a box going down keeps its sessions' scheduled commands"
 assert_has "$(grep -A2 '^RESUME_MARK=' "$TMP/helper.bash")" 'RESUME_MARK="$RESUME_MARK-$wb_env"' \
     "each environment has its own restore marker (env 0 keeps live-<uid>)"
-assert_eq "power_off" "$(grep -A1 '^    down)' "$TMP/helper.bash" | tail -n1 | tr -d ' ')" \
-    "marker is cleared only after power_off succeeded"
 assert_eq 2 "$(grep -c 'if \[ "$BOOT_COLD" = 1 \]; then resume_after_boot; fi' "$TMP/helper.bash")" \
     "restore/discard runs after cold boots only"
 assert_eq 0 "$(awk '/^boot_min\(\)/,/^}/' "$TMP/helper.bash" | grep -c resume_after_boot || true)" \

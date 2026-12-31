@@ -656,6 +656,8 @@ recreates the box's tmux sessions, windows, pane layout and directories, and
 reopens the Claude Code/Codex chat that ran in each pane. Chats that were mid-turn
 continue on their own with one fixed prompt telling the agent to check its
 interrupted work. A clean stop restores nothing: the user closed those sessions.
+The exception is `waterbox restart` with live sessions: it asks whether to restore
+them, defaulting to yes, and then takes the same path.
 
 Split of responsibilities:
 
@@ -664,6 +666,10 @@ Split of responsibilities:
   creates it; `down` removes it only after `power_off` succeeded. A cold boot that
   still finds it starts `waterbox-resume@restore` inside the box, otherwise
   `waterbox-resume@discard`, through `systemctl -M` with a deadline. Never fatal.
+- `down --restore` (a restart that keeps its sessions) saves the layout once more,
+  then leaves the marker in place, containing `restart` so the next boot does not
+  call it an unclean shutdown. The CLI keeps the sessions' scheduled commands too,
+  and the in-box `session-closed` cleanup skips a box that is shutting down.
 - The marker stays outside the rootfs (the box cannot forge or delete it) and
   outside the user's home (the NOPASSWD caller could otherwise aim the root write
   at another file through a symlink).
